@@ -1,0 +1,317 @@
+/**
+ * Soniox STT Provider Implementation
+ * 
+ * Connects to Soniox Real-time WebSocket API for speech-to-text and translation.
+ * 
+ * Key Soniox API concepts:
+ * - Send JSON config message first, then stream binary audio frames
+ * - Receive JSON responses with tokens array
+ * - Tokens have `is_final` flag: false = may change, true = stable
+ * - Translation tokens have `translation_status`: "none", "original", "translation"
+ * - Speaker diarization provides `speaker` field (e.g., "1", "2")
+ * - Send empty frame to gracefully close and get final tokens
+ * 
+ * @see https://soniox.com/docs/stt/api-reference/websocket-api
+ */
+
+import { EventEmitter } from 'events';
+import WebSocket from 'ws';
+import { config } from '../../config.js';
+import type { SttSessionConfig, SttToken, TranslationStatus } from '../../../shared/types.js';
+import type { SttProvider, SttSession } from './stt-provider.js';
+
+/**
+ * Soniox WebSocket configuration message format
+ */
+interface SonioxConfig {
+  api_key: string;
+  model: string;
+  audio_format: string;
+  sample_rate: number;
+  num_channels: number;
+  language_hints?: string[];
+  context?: string[];
+  enable_speaker_diarization?: boolean;
+  enable_language_identification?: boolean;
+  enable_endpoint_detection?: boolean;
+  translation?: {
+    type: 'one_way' | 'two_way';
+    target_language?: string;
+    language_a?: string;
+    language_b?: string;
+  };
+  client_reference_id?: string;
+}
+
+/**
+ * Soniox token response format
+ */
+interface SonioxToken {
+  text: string;
+  start_ms?: number;
+  end_ms?: number;
+  is_final?: boolean;
+  speaker?: string;
+  confidence?: number;
+  language?: string;
+  source_language?: string;
+  translation_status?: 'none' | 'original' | 'translation';
+}
+
+/**
+ * Soniox WebSocket response format
+ */
+interface SonioxResponse {
+  tokens?: SonioxToken[];
+  audio_final_proc_ms?: number;
+  audio_total_proc_ms?: number;
+  finished?: boolean;
+  error?: {
+    code: number;
+    message: string;
+  };
+}
+
+/**
+ * Soniox STT Session implementation
+ */
+class SonioxSttSession extends EventEmitter implements SttSession {
+  readonly sessionId: string;
+  private ws: WebSocket | null = null;
+  private _isConnected = false;
+  private configSent = false;
+  private readonly sessionConfig: SttSessionConfig;
+
+  constructor(sessionConfig: SttSessionConfig) {
+    super();
+    this.sessionId = sessionConfig.sessionId;
+    this.sessionConfig = sessionConfig;
+  }
+
+  get isConnected(): boolean {
+    return this._isConnected;
+  }
+
+  /**
+   * Connect to Soniox WebSocket and send configuration
+   */
+  async connect(): Promise<void> {
+    return new Promise((resolve, reject) => {
+      console.log(`[Soniox] Connecting for session ${this.sessionId}...`);
+
+      this.ws = new WebSocket(config.soniox.websocketUrl);
+
+      this.ws.on('open', () => {
+        console.log(`[Soniox] WebSocket connected for session ${this.sessionId}`);
+        this._isConnected = true;
+        this.sendConfig();
+        resolve();
+      });
+
+      this.ws.on('message', (data: WebSocket.RawData) => {
+        this.handleMessage(data);
+      });
+
+      this.ws.on('error', (error: Error) => {
+        console.error(`[Soniox] WebSocket error for session ${this.sessionId}:`, error.message);
+        if (!this._isConnected) {
+          reject(error);
+        } else {
+          this.emit('error', error);
+        }
+      });
+
+      this.ws.on('close', (code: number, reason: Buffer) => {
+        console.log(`[Soniox] WebSocket closed for session ${this.sessionId}: ${code} - ${reason.toString()}`);
+        this._isConnected = false;
+        this.emit('end');
+      });
+    });
+  }
+
+  /**
+   * Build and send the Soniox configuration message
+   */
+  private sendConfig(): void {
+    if (!this.ws || this.configSent) return;
+
+    // Build Soniox configuration object
+    // See: https://soniox.com/docs/stt/api-reference/websocket-api
+    const sonioxConfig: SonioxConfig = {
+      api_key: config.soniox.apiKey,
+      model: this.sessionConfig.model,
+      audio_format: this.sessionConfig.audioFormat,
+      sample_rate: this.sessionConfig.sampleRate,
+      num_channels: this.sessionConfig.numChannels,
+      language_hints: this.sessionConfig.languageHints,
+      enable_speaker_diarization: this.sessionConfig.enableSpeakerDiarization,
+      enable_language_identification: this.sessionConfig.enableLanguageIdentification,
+      enable_endpoint_detection: this.sessionConfig.enableEndpointDetection,
+      client_reference_id: this.sessionConfig.clientReferenceId || this.sessionId,
+    };
+
+    // Add context terms if provided
+    if (this.sessionConfig.context && this.sessionConfig.context.length > 0) {
+      sonioxConfig.context = this.sessionConfig.context;
+    }
+
+    // Add translation configuration if enabled
+    // See: https://soniox.com/docs/stt/rt/real-time-translation
+    if (this.sessionConfig.translation) {
+      sonioxConfig.translation = {
+        type: this.sessionConfig.translation.type,
+      };
+
+      if (this.sessionConfig.translation.type === 'one_way') {
+        // One-way translation: translate all speech to target language
+        sonioxConfig.translation.target_language = this.sessionConfig.translation.targetLanguage;
+      } else if (this.sessionConfig.translation.type === 'two_way') {
+        // Two-way translation: translate between language_a and language_b
+        sonioxConfig.translation.language_a = this.sessionConfig.translation.languageA;
+        sonioxConfig.translation.language_b = this.sessionConfig.translation.languageB;
+      }
+    }
+
+    console.log(`[Soniox] Sending config for session ${this.sessionId}:`, {
+      model: sonioxConfig.model,
+      audio_format: sonioxConfig.audio_format,
+      sample_rate: sonioxConfig.sample_rate,
+      language_hints: sonioxConfig.language_hints,
+      translation: sonioxConfig.translation,
+      enable_speaker_diarization: sonioxConfig.enable_speaker_diarization,
+    });
+
+    this.ws.send(JSON.stringify(sonioxConfig));
+    this.configSent = true;
+  }
+
+  /**
+   * Handle incoming Soniox WebSocket messages
+   */
+  private handleMessage(data: WebSocket.RawData): void {
+    try {
+      const response: SonioxResponse = JSON.parse(data.toString());
+
+      // Handle errors
+      if (response.error) {
+        console.error(`[Soniox] Error for session ${this.sessionId}:`, response.error);
+        this.emit('error', new Error(`Soniox error ${response.error.code}: ${response.error.message}`));
+        return;
+      }
+
+      // Handle finished signal
+      if (response.finished) {
+        console.log(`[Soniox] Session ${this.sessionId} finished`);
+        this.emit('finished');
+        return;
+      }
+
+      // Handle tokens
+      if (response.tokens && response.tokens.length > 0) {
+        const tokens = this.convertTokens(response.tokens);
+        
+        // Log token summary for debugging
+        const finalCount = tokens.filter(t => t.isFinal).length;
+        const translationCount = tokens.filter(t => t.translationStatus === 'TRANSLATION').length;
+        console.log(`[Soniox] Session ${this.sessionId} received ${tokens.length} tokens (${finalCount} final, ${translationCount} translations)`);
+        
+        this.emit('tokens', tokens);
+      }
+    } catch (error) {
+      console.error(`[Soniox] Failed to parse message for session ${this.sessionId}:`, error);
+    }
+  }
+
+  /**
+   * Convert Soniox tokens to our internal format
+   */
+  private convertTokens(sonioxTokens: SonioxToken[]): SttToken[] {
+    return sonioxTokens.map((token): SttToken => {
+      // Map Soniox translation_status to our TranslationStatus enum
+      let translationStatus: TranslationStatus = 'NONE';
+      if (token.translation_status === 'original') {
+        translationStatus = 'ORIGINAL';
+      } else if (token.translation_status === 'translation') {
+        translationStatus = 'TRANSLATION';
+      }
+
+      return {
+        text: token.text,
+        startMs: token.start_ms,
+        endMs: token.end_ms,
+        isFinal: token.is_final ?? false,
+        speaker: token.speaker,
+        confidence: token.confidence,
+        language: token.language,
+        sourceLanguage: token.source_language,
+        translationStatus,
+      };
+    });
+  }
+
+  /**
+   * Send audio data to Soniox
+   * Audio should be 16-bit PCM, mono, 16kHz
+   */
+  sendAudio(chunk: Buffer): void {
+    if (!this.ws || !this._isConnected) {
+      console.warn(`[Soniox] Cannot send audio: session ${this.sessionId} not connected`);
+      return;
+    }
+
+    // Send audio as binary WebSocket frame
+    this.ws.send(chunk);
+  }
+
+  /**
+   * Gracefully close the STT session
+   * Sends an empty frame to signal end of stream
+   */
+  async close(): Promise<void> {
+    if (!this.ws) return;
+
+    console.log(`[Soniox] Closing session ${this.sessionId}`);
+
+    // Send empty frame to signal end of stream
+    // This triggers Soniox to finalize any remaining tokens
+    if (this._isConnected) {
+      this.ws.send(Buffer.alloc(0));
+    }
+
+    // Wait for connection to close
+    return new Promise((resolve) => {
+      if (!this.ws) {
+        resolve();
+        return;
+      }
+
+      const timeout = setTimeout(() => {
+        if (this.ws) {
+          this.ws.terminate();
+        }
+        resolve();
+      }, 5000);
+
+      this.ws.once('close', () => {
+        clearTimeout(timeout);
+        resolve();
+      });
+
+      this.ws.close();
+    });
+  }
+}
+
+/**
+ * Soniox STT Provider
+ */
+export class SonioxSttProvider implements SttProvider {
+  readonly name = 'soniox';
+
+  async createSession(sessionConfig: SttSessionConfig): Promise<SttSession> {
+    const session = new SonioxSttSession(sessionConfig);
+    await session.connect();
+    return session;
+  }
+}
+

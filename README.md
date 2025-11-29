@@ -1,2 +1,175 @@
-# LiveAudioTranslation
-In this repo it will be implemented the live event feature, where it will receive live audio feed and through an api call to a Text to Speech (TTS) model it will automatically translate it in real time. 
+# Live Audio Translation
+
+Real-time live captions and translation for conference events using Soniox Speech-to-Text API.
+
+## Features
+
+- **Live Captions**: Low-latency transcription with speaker diarization
+- **Live Translation**: Real-time translation to 60+ languages
+- **Custom Vocabulary**: Support for domain-specific terms, names, and brands
+- **Final vs Non-final tokens**: Clear distinction between stable and draft text
+- **WebSocket streaming**: Real-time updates to audience clients
+
+## Project Structure
+
+```
+├── bin/                          # CLI tools
+│   ├── start-session.ts          # Create sessions and generate QR codes
+│   └── test-soniox.ts            # Test Soniox connection
+├── src/
+│   ├── server/
+│   │   ├── app.ts                # Express server entry point
+│   │   ├── config.ts             # Environment configuration
+│   │   ├── db/
+│   │   │   └── client.ts         # Prisma client
+│   │   ├── routes/
+│   │   │   └── sessions.ts       # REST API for sessions
+│   │   ├── services/
+│   │   │   └── stt/              # STT provider abstraction
+│   │   │       ├── index.ts
+│   │   │       ├── stt-provider.ts     # Provider interface
+│   │   │       ├── stt-factory.ts      # Provider factory
+│   │   │       └── soniox-stt-service.ts  # Soniox implementation
+│   │   ├── sessions/
+│   │   │   └── session-manager.ts  # Session lifecycle management
+│   │   └── websocket/
+│   │       ├── panel-socket.ts   # Panel audio input handler
+│   │       └── audience-socket.ts # Audience client handler
+│   └── shared/
+│       └── types.ts              # Shared TypeScript types
+├── prisma/
+│   └── schema.prisma             # Database schema
+├── docs/
+│   └── features.md               # Feature documentation
+└── package.json
+```
+
+## Prerequisites
+
+- Node.js 18+
+- PostgreSQL database
+- Soniox API key (get one at https://soniox.com)
+
+## Setup
+
+1. **Install dependencies:**
+   ```bash
+   npm install
+   ```
+
+2. **Configure environment:**
+   ```bash
+   cp .env.example .env
+   # Edit .env with your settings:
+   # - SONIOX_API_KEY: Your Soniox API key
+   # - DATABASE_URL: PostgreSQL connection string
+   ```
+
+3. **Set up database:**
+   ```bash
+   npm run db:push
+   ```
+
+4. **Start the server:**
+   ```bash
+   npm run dev
+   ```
+
+## Usage
+
+### Stage 1: Backend Only (Terminal Output)
+
+1. **Start the server:**
+   ```bash
+   npm run dev
+   ```
+
+2. **Create a session:**
+   ```bash
+   npm run start-session -- \
+     --input-lang en \
+     --target-lang el \
+     --session-name "AI Panel" \
+     --terms "Soniox,WCAG,LLM"
+   ```
+
+3. **Test Soniox connection:**
+   ```bash
+   npm run test-soniox
+   ```
+
+4. **Test with audio file:**
+   ```bash
+   npm run test-soniox -- --audio path/to/audio.pcm --input-lang en --target-lang el
+   ```
+
+### API Endpoints
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/health` | GET | Health check |
+| `/api/sessions` | POST | Create new session |
+| `/api/sessions/:id` | GET | Get session details |
+| `/api/sessions/:id/end` | POST | End a session |
+| `/ws/panel/:sessionId` | WS | Panel audio input |
+| `/ws/audience/:sessionId` | WS | Audience updates |
+
+### CLI Options
+
+```bash
+npm run start-session -- [options]
+
+Options:
+  -i, --input-lang <code>   Input/spoken language (required)
+  -t, --target-lang <code>  Target translation language
+  -n, --session-name <name> Session name (default: "Live Session")
+  --terms <terms>           Comma-separated context terms
+  --two-way                 Enable two-way translation
+  --lang-a <code>           First language for two-way
+  --lang-b <code>           Second language for two-way
+  --server-url <url>        Backend URL (default: http://localhost:3000)
+  --no-qr                   Don't generate QR code
+  --qr-terminal             Print QR code to terminal
+```
+
+## Architecture
+
+### Provider-Agnostic Design
+
+The STT service layer is designed to be provider-agnostic:
+
+- `SttProvider` interface defines the contract
+- `SonioxSttProvider` implements Soniox-specific logic
+- `getSttProvider()` factory returns the configured provider
+- Switch providers via `STT_PROVIDER` environment variable
+
+### WebSocket Protocol
+
+**Panel → Server:**
+- `start_streaming`: Begin STT session
+- `stop_streaming`: End STT session
+- `audio_chunk`: Base64-encoded PCM audio
+
+**Server → Audience:**
+- `state`: Initial session state with recent tokens
+- `tokens`: Incremental token updates
+- `utterance_finalized`: Complete utterance
+- `session_ended`: Session has ended
+
+### Token Types
+
+Tokens from Soniox include:
+- `isFinal`: `true` = stable, `false` = may change
+- `translationStatus`: `NONE`, `ORIGINAL`, or `TRANSLATION`
+- `speaker`: Speaker ID for diarization
+- `language`: Detected language code
+
+## Development Stages
+
+- [x] **Stage 1**: Backend server with terminal output
+- [ ] **Stage 2**: Web frontend (audience + panel capture)
+- [ ] **Stage 3**: Docker deployment
+
+## License
+
+MIT

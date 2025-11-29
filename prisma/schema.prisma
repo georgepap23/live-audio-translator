@@ -1,0 +1,159 @@
+// Prisma schema for Live Audio Translation
+// Database: PostgreSQL
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// Session represents a live transcription/translation session
+model Session {
+  id              String   @id @default(uuid())
+  name            String
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  endedAt         DateTime?
+  
+  // Language configuration
+  inputLanguage   String   // Primary spoken language (ISO code, e.g., "en")
+  translationType TranslationType @default(NONE)
+  targetLanguage  String?  // For one-way translation (ISO code, e.g., "el")
+  languageA       String?  // For two-way translation
+  languageB       String?  // For two-way translation
+  
+  // Custom vocabulary and context
+  contextTerms    Json     @default("[]") // Array of special terms, names, brands
+  
+  // Full Soniox configuration stored for reference
+  config          Json     @default("{}")
+  
+  // Session status
+  status          SessionStatus @default(CREATED)
+  
+  // Relations
+  speakers        Speaker[]
+  utterances      Utterance[]
+  tokens          Token[]
+  
+  @@index([status])
+  @@index([createdAt])
+}
+
+enum TranslationType {
+  NONE      // No translation, transcription only
+  ONE_WAY   // Translate all speech to a single target language
+  TWO_WAY   // Translate between two languages bidirectionally
+}
+
+enum SessionStatus {
+  CREATED   // Session created but not started
+  ACTIVE    // Session is actively streaming
+  PAUSED    // Session is paused
+  ENDED     // Session has ended
+}
+
+// Speaker represents a diarized speaker in a session
+model Speaker {
+  id                  String   @id @default(uuid())
+  sessionId           String
+  session             Session  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  
+  // Soniox speaker label (e.g., "1", "2")
+  sonioxSpeakerLabel  String
+  
+  // Display name (can be set by operator)
+  displayName         String?
+  
+  // Color for UI display
+  color               String?
+  
+  createdAt           DateTime @default(now())
+  
+  // Relations
+  utterances          Utterance[]
+  tokens              Token[]
+  
+  @@unique([sessionId, sonioxSpeakerLabel])
+  @@index([sessionId])
+}
+
+// Utterance represents a complete spoken segment (after finalization)
+model Utterance {
+  id              String   @id @default(uuid())
+  sessionId       String
+  session         Session  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  
+  speakerId       String?
+  speaker         Speaker? @relation(fields: [speakerId], references: [id])
+  
+  // Timing (in milliseconds from session start)
+  startMs         Int
+  endMs           Int
+  
+  // Language information
+  sourceLanguage  String
+  
+  // Text content
+  textOriginal    String   // Original transcribed text
+  textTranslated  String?  // Translated text (if applicable)
+  
+  createdAt       DateTime @default(now())
+  
+  // Relations
+  tokens          Token[]
+  
+  @@index([sessionId])
+  @@index([speakerId])
+  @@index([startMs])
+}
+
+// Token represents individual words/subwords from the STT stream
+model Token {
+  id                String   @id @default(uuid())
+  sessionId         String
+  session           Session  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  
+  utteranceId       String?
+  utterance         Utterance? @relation(fields: [utteranceId], references: [id])
+  
+  speakerId         String?
+  speaker           Speaker? @relation(fields: [speakerId], references: [id])
+  
+  // Token content
+  text              String
+  
+  // Timing (in milliseconds from session start)
+  startMs           Int?
+  endMs             Int?
+  
+  // Finalization status
+  isFinal           Boolean  @default(false)
+  
+  // Translation status
+  translationStatus TranslationStatus @default(NONE)
+  
+  // Language information
+  language          String?
+  sourceLanguage    String?
+  
+  // Confidence score (0.0 - 1.0)
+  confidence        Float?
+  
+  createdAt         DateTime @default(now())
+  
+  @@index([sessionId])
+  @@index([utteranceId])
+  @@index([isFinal])
+  @@index([createdAt])
+}
+
+enum TranslationStatus {
+  NONE        // Not a translation token (original transcription without translation enabled)
+  ORIGINAL    // Original transcribed token (when translation is enabled)
+  TRANSLATION // Translated token
+}
+

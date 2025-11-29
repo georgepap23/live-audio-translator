@@ -1,0 +1,53 @@
+{
+  "name": "live-audio-translation",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Real-time live captions and translation for conference events using Soniox API",
+  "main": "dist/src/server/app.js",
+  "scripts": {
+    "dev": "tsx watch src/server/app.ts",
+    "build": "tsc",
+    "start": "node dist/server/app.js",
+    "start-session": "tsx bin/start-session.ts",
+    "test-soniox": "tsx bin/test-soniox.ts",
+    "db:generate": "prisma generate",
+    "db:migrate": "prisma migrate dev",
+    "db:push": "prisma db push",
+    "db:studio": "prisma studio"
+  },
+  "keywords": [
+    "transcription",
+    "translation",
+    "soniox",
+    "real-time",
+    "captions",
+    "websocket"
+  ],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "@prisma/client": "^6.0.1",
+    "@soniox/speech-to-text-web": "^1.3.0",
+    "chalk": "^5.3.0",
+    "commander": "^12.1.0",
+    "dotenv": "^16.4.5",
+    "express": "^4.21.1",
+    "qrcode": "^1.5.4",
+    "qrcode-terminal": "^0.12.0",
+    "uuid": "^11.0.3",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.9.3",
+    "@types/qrcode": "^1.5.5",
+    "@types/uuid": "^10.0.0",
+    "@types/ws": "^8.5.13",
+    "prisma": "^6.0.1",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
