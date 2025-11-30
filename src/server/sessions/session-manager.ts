@@ -47,6 +47,9 @@ interface ActiveSession {
   finalTokens: SttToken[];
   pendingTokens: SttToken[];
   
+  // Utterance buffer - accumulates tokens until <end> is received
+  utteranceBuffer: SttToken[];
+  
   // Speaker tracking
   speakers: Map<string, { id: string; displayName: string; color: string }>;
 }
@@ -123,13 +126,14 @@ class SessionManager extends EventEmitter {
       panelClient: null,
       finalTokens: [],
       pendingTokens: [],
+      utteranceBuffer: [],
       speakers: new Map(),
     };
 
     this.sessions.set(dbSession.id, activeSession);
 
-    const audienceUrl = `${config.appUrl}/session/${dbSession.id}`;
-    const panelCaptureUrl = `${config.appUrl}/panel/${dbSession.id}`;
+    const audienceUrl = `${config.frontendUrl}/session/${dbSession.id}`;
+    const panelCaptureUrl = `${config.frontendUrl}/panel/${dbSession.id}`;
 
     console.log(`[SessionManager] Created session ${dbSession.id}: "${sessionConfig.name}"`);
     this.emit('session:created', dbSession.id);
@@ -159,8 +163,16 @@ class SessionManager extends EventEmitter {
 
   /**
    * Start streaming for a session (called when panel connects)
+   * 
+   * @param sessionId - Session ID
+   * @param panelClient - WebSocket connection to panel
+   * @param audioFormat - Audio format from client (default: webm_opus for browser)
    */
-  async startStreaming(sessionId: string, panelClient: WebSocket): Promise<void> {
+  async startStreaming(
+    sessionId: string, 
+    panelClient: WebSocket,
+    audioFormat: string = 'webm_opus'
+  ): Promise<void> {
     const session = this.sessions.get(sessionId);
     if (!session) {
       throw new Error(`Session ${sessionId} not found`);
@@ -174,7 +186,8 @@ class SessionManager extends EventEmitter {
     session.panelClient = panelClient;
 
     // Build STT session configuration
-    const sttConfig = this.buildSttConfig(session);
+    // Use the audio format provided by the client (webm_opus for browser, pcm_s16le for raw PCM)
+    const sttConfig = this.buildSttConfig(session, audioFormat);
 
     try {
       // Create STT session with the provider
@@ -216,12 +229,15 @@ class SessionManager extends EventEmitter {
 
   /**
    * Build STT configuration from session data
+   * 
+   * @param session - The active session
+   * @param audioFormat - Audio format: 'pcm_s16le' for raw PCM (required by Soniox real-time API)
    */
-  private buildSttConfig(session: ActiveSession): SttSessionConfig {
+  private buildSttConfig(session: ActiveSession, audioFormat: string = 'pcm_s16le'): SttSessionConfig {
     const sttConfig: SttSessionConfig = {
       sessionId: session.id,
       model: config.soniox.model,
-      audioFormat: 'pcm_s16le',
+      audioFormat,
       sampleRate: 16000,
       numChannels: 1,
       languageHints: [session.dbSession.inputLanguage],
@@ -276,16 +292,19 @@ class SessionManager extends EventEmitter {
     for (const token of tokens) {
       if (token.speaker && !session.speakers.has(token.speaker)) {
         const speakerIndex = session.speakers.size;
+        // Soniox speaker labels are "1", "2", "3", etc. (1-indexed)
+        // So we use them directly without adding 1
+        const speakerNumber = parseInt(token.speaker) || (speakerIndex + 1);
         const speaker = {
-          id: token.speaker,
-          displayName: `Speaker ${parseInt(token.speaker) + 1}`,
+          id: token.speaker, // Temporary: will be replaced with database UUID
+          displayName: `Speaker ${speakerNumber}`,
           color: SPEAKER_COLORS[speakerIndex % SPEAKER_COLORS.length],
         };
         session.speakers.set(token.speaker, speaker);
 
         // Create speaker in database
         try {
-          await prisma.speaker.create({
+          const dbSpeaker = await prisma.speaker.create({
             data: {
               sessionId,
               sonioxSpeakerLabel: token.speaker,
@@ -293,9 +312,35 @@ class SessionManager extends EventEmitter {
               color: speaker.color,
             },
           });
+          // Update the Map with the database UUID
+          session.speakers.set(token.speaker, {
+            id: dbSpeaker.id, // Store database UUID, not Soniox label
+            displayName: speaker.displayName,
+            color: speaker.color,
+          });
         } catch (error) {
-          // Ignore duplicate key errors
-          if (!(error instanceof Error && error.message.includes('Unique constraint'))) {
+          // If it's a duplicate, fetch the existing speaker
+          if (error instanceof Error && error.message.includes('Unique constraint')) {
+            try {
+              const existingSpeaker = await prisma.speaker.findUnique({
+                where: {
+                  sessionId_sonioxSpeakerLabel: {
+                    sessionId,
+                    sonioxSpeakerLabel: token.speaker,
+                  },
+                },
+              });
+              if (existingSpeaker) {
+                session.speakers.set(token.speaker, {
+                  id: existingSpeaker.id,
+                  displayName: existingSpeaker.displayName || speaker.displayName,
+                  color: existingSpeaker.color || speaker.color,
+                });
+              }
+            } catch (fetchError) {
+              console.error(`[SessionManager] Failed to fetch existing speaker:`, fetchError);
+            }
+          } else {
             console.error(`[SessionManager] Failed to create speaker:`, error);
           }
         }
@@ -309,9 +354,10 @@ class SessionManager extends EventEmitter {
     session.finalTokens.push(...finalTokens);
     session.pendingTokens = pendingTokens;
 
-    // Store final tokens in database
+    // Store final tokens in database and accumulate for utterances
     if (finalTokens.length > 0) {
       try {
+        // Create tokens in database
         await prisma.token.createMany({
           data: finalTokens.map(token => ({
             sessionId,
@@ -325,9 +371,26 @@ class SessionManager extends EventEmitter {
             confidence: token.confidence ?? null,
             speakerId: token.speaker ? session.speakers.get(token.speaker)?.id : null,
           })),
+          skipDuplicates: true, // Skip if token already exists
         });
+        
+        // Accumulate tokens in utterance buffer
+        // Filter out <end> tokens from buffer but check if we should finalize
+        const hasEndToken = finalTokens.some(t => t.text === '<end>');
+        const tokensForBuffer = finalTokens.filter(t => t.text !== '<end>');
+        session.utteranceBuffer.push(...tokensForBuffer);
+        
+        // When we see <end>, finalize the buffered utterance
+        if (hasEndToken && session.utteranceBuffer.length > 0) {
+          await this.finalizeUtterances(sessionId, session.utteranceBuffer);
+          session.utteranceBuffer = []; // Clear buffer after finalizing
+        }
       } catch (error) {
         console.error(`[SessionManager] Failed to store tokens:`, error);
+        // Log the full error for debugging
+        if (error instanceof Error) {
+          console.error(`[SessionManager] Error details:`, error.message, error.stack);
+        }
       }
     }
 
@@ -349,7 +412,8 @@ class SessionManager extends EventEmitter {
    */
   private logTokensToTerminal(_sessionId: string, tokens: SttToken[]): void {
     for (const token of tokens) {
-      const speakerLabel = token.speaker ? `[Speaker ${parseInt(token.speaker) + 1}]` : '';
+      const speakerNumber = token.speaker ? (parseInt(token.speaker) || 1) : 0;
+      const speakerLabel = token.speaker ? `[Speaker ${speakerNumber}]` : '';
       const finalLabel = token.isFinal ? '✓' : '○';
       const translationLabel = token.translationStatus === 'TRANSLATION' ? '🌐' : '';
       const langLabel = token.language ? `(${token.language})` : '';
@@ -357,6 +421,160 @@ class SessionManager extends EventEmitter {
       console.log(
         `${finalLabel} ${speakerLabel} ${translationLabel}${langLabel}: ${token.text}`
       );
+    }
+  }
+
+  /**
+   * Group final tokens into utterances and save them to the database
+   * An utterance is a complete spoken segment, typically grouped by:
+   * - Same speaker
+   * - Consecutive tokens (no large time gaps)
+   * 
+   * IMPORTANT: We group ALL tokens (both original and translation) together
+   * by speaker and time, then extract original and translated text separately.
+   */
+  private async finalizeUtterances(sessionId: string, tokens: SttToken[]): Promise<void> {
+    if (tokens.length === 0) return;
+
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+
+    // Group tokens by speaker first, then by time windows
+    // We want to group ORIGINAL and TRANSLATION tokens together for the same utterance
+    const tokensBySpeaker = new Map<string, SttToken[]>();
+    
+    for (const token of tokens) {
+      const speakerKey = token.speaker || 'unknown';
+      if (!tokensBySpeaker.has(speakerKey)) {
+        tokensBySpeaker.set(speakerKey, []);
+      }
+      tokensBySpeaker.get(speakerKey)!.push(token);
+    }
+
+    // Process each speaker's tokens
+    for (const [, speakerTokens] of tokensBySpeaker.entries()) {
+      // Sort tokens by start time
+      const sortedTokens = speakerTokens.sort((a, b) => {
+        const aTime = a.startMs ?? 0;
+        const bTime = b.startMs ?? 0;
+        return aTime - bTime;
+      });
+
+      // Group into utterances by time gaps (> 2 seconds = new utterance)
+      const utteranceGroups: SttToken[][] = [];
+      let currentGroup: SttToken[] = [];
+
+      for (let i = 0; i < sortedTokens.length; i++) {
+        const token = sortedTokens[i];
+        const prevToken = i > 0 ? sortedTokens[i - 1] : null;
+
+        // Check if we should start a new utterance
+        const shouldBreak =
+          !prevToken ||
+          (token.startMs !== undefined &&
+            prevToken.endMs !== undefined &&
+            token.startMs - prevToken.endMs > 2000); // 2 second gap
+
+        if (shouldBreak && currentGroup.length > 0) {
+          utteranceGroups.push(currentGroup);
+          currentGroup = [token];
+        } else {
+          currentGroup.push(token);
+        }
+      }
+
+      // Add the last group
+      if (currentGroup.length > 0) {
+        utteranceGroups.push(currentGroup);
+      }
+
+      // Create utterances for each group
+      for (const group of utteranceGroups) {
+        if (group.length === 0) continue;
+
+        // Get the first token's properties
+        const firstToken = group[0];
+        const lastToken = group[group.length - 1];
+
+        // Build original and translated text from ALL tokens in the group
+        // Group by translation status to separate original and translation
+        const originalTokens = group.filter(t => 
+          t.translationStatus === 'ORIGINAL' || t.translationStatus === 'NONE'
+        );
+        const translatedTokens = group.filter(t => 
+          t.translationStatus === 'TRANSLATION'
+        );
+
+        // Join tokens WITHOUT spaces - tokens already include proper spacing
+        const textOriginal = originalTokens.map(t => t.text).join('').trim();
+        const textTranslated = translatedTokens.length > 0
+          ? translatedTokens.map(t => t.text).join('').trim()
+          : null;
+
+        // Skip if no original text (shouldn't happen, but safety check)
+        if (!textOriginal) continue;
+
+        // Get speaker ID
+        const speakerId = firstToken.speaker
+          ? session.speakers.get(firstToken.speaker)?.id
+          : null;
+
+        // Calculate timing
+        const startMs = firstToken.startMs ?? 0;
+        const endMs = lastToken.endMs ?? startMs;
+
+        // Get source language
+        const sourceLanguage = firstToken.sourceLanguage || firstToken.language || session.dbSession.inputLanguage;
+
+        try {
+          // Create utterance
+          const utterance = await prisma.utterance.create({
+            data: {
+              sessionId,
+              speakerId,
+              startMs,
+              endMs,
+              sourceLanguage,
+              textOriginal,
+              textTranslated,
+            },
+          });
+
+          // Update tokens with utteranceId
+          // Link ALL tokens in the group (both original and translation)
+          // We match by speaker, time window, and session
+          await prisma.token.updateMany({
+            where: {
+              sessionId,
+              speakerId: speakerId || undefined,
+              startMs: {
+                gte: startMs - 100, // Small buffer for timing
+                lte: endMs + 100,
+              },
+              utteranceId: null, // Only update tokens not already linked
+            },
+            data: {
+              utteranceId: utterance.id,
+            },
+          });
+
+          // Broadcast utterance finalized event
+          this.broadcastToAudience(sessionId, {
+            type: 'utterance_finalized',
+            utteranceId: utterance.id,
+            text: textOriginal,
+            translatedText: textTranslated || undefined,
+            speaker: firstToken.speaker ? `Speaker ${parseInt(firstToken.speaker) || 1}` : undefined,
+          });
+
+          console.log(`[SessionManager] Created utterance ${utterance.id} for session ${sessionId}: "${textOriginal}" | "${textTranslated || '(no translation)'}"`);
+        } catch (error) {
+          console.error(`[SessionManager] Failed to create utterance:`, error);
+          if (error instanceof Error) {
+            console.error(`[SessionManager] Error details:`, error.message);
+          }
+        }
+      }
     }
   }
 

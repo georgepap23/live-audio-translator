@@ -122,7 +122,12 @@ class SonioxSttSession extends EventEmitter implements SttSession {
       });
 
       this.ws.on('close', (code: number, reason: Buffer) => {
-        console.log(`[Soniox] WebSocket closed for session ${this.sessionId}: ${code} - ${reason.toString()}`);
+        const reasonStr = reason.toString();
+        console.log(`[Soniox] WebSocket closed for session ${this.sessionId}: ${code} - ${reasonStr || '(no reason)'}`);
+        if (code !== 1000 && code !== 1001) {
+          // Not a normal closure - log as error
+          console.error(`[Soniox] Unexpected close code ${code} for session ${this.sessionId}. Reason: ${reasonStr}`);
+        }
         this._isConnected = false;
         this.emit('end');
       });
@@ -172,6 +177,7 @@ class SonioxSttSession extends EventEmitter implements SttSession {
       }
     }
 
+    // Log the config object (for debugging - shows object structure)
     console.log(`[Soniox] Sending config for session ${this.sessionId}:`, {
       model: sonioxConfig.model,
       audio_format: sonioxConfig.audio_format,
@@ -181,7 +187,10 @@ class SonioxSttSession extends EventEmitter implements SttSession {
       enable_speaker_diarization: sonioxConfig.enable_speaker_diarization,
     });
 
-    this.ws.send(JSON.stringify(sonioxConfig));
+    // Send the config as JSON string (JSON.stringify automatically uses double quotes)
+    const configJson = JSON.stringify(sonioxConfig);
+    console.log(`[Soniox] Config JSON string being sent:`, configJson);
+    this.ws.send(configJson);
     this.configSent = true;
   }
 
@@ -190,11 +199,13 @@ class SonioxSttSession extends EventEmitter implements SttSession {
    */
   private handleMessage(data: WebSocket.RawData): void {
     try {
-      const response: SonioxResponse = JSON.parse(data.toString());
+      const messageStr = data.toString();
+      console.log(`[Soniox] Received message for session ${this.sessionId}:`, messageStr);
+      const response: SonioxResponse = JSON.parse(messageStr);
 
-      // Handle errors
+      // Handle errors FIRST - Soniox may send error before closing
       if (response.error) {
-        console.error(`[Soniox] Error for session ${this.sessionId}:`, response.error);
+        console.error(`[Soniox] Error for session ${this.sessionId}:`, JSON.stringify(response.error, null, 2));
         this.emit('error', new Error(`Soniox error ${response.error.code}: ${response.error.message}`));
         return;
       }

@@ -17,6 +17,22 @@ Real-time live captions and translation for conference events using Soniox Speec
 │   ├── start-session.ts          # Create sessions and generate QR codes
 │   └── test-soniox.ts            # Test Soniox connection
 ├── src/
+│   ├── client/                   # React frontend (Vite)
+│   │   ├── src/
+│   │   │   ├── main.tsx          # App entry point
+│   │   │   ├── App.tsx           # Home page
+│   │   │   ├── pages/
+│   │   │   │   ├── PanelCapturePage.tsx  # Panel audio capture UI
+│   │   │   │   └── AudiencePage.tsx      # Audience captions view
+│   │   │   ├── components/
+│   │   │   │   ├── CaptionDisplay.tsx    # Caption rendering
+│   │   │   │   └── SettingsPanel.tsx     # Audience settings
+│   │   │   ├── lib/
+│   │   │   │   └── AudioStreamer.ts      # WebSocket audio streamer
+│   │   │   └── styles/
+│   │   │       └── global.css            # Global styles
+│   │   ├── package.json
+│   │   └── vite.config.ts
 │   ├── server/
 │   │   ├── app.ts                # Express server entry point
 │   │   ├── config.ts             # Environment configuration
@@ -77,7 +93,44 @@ Real-time live captions and translation for conference events using Soniox Speec
 
 ## Usage
 
-### Stage 1: Backend Only (Terminal Output)
+### Quick Start (Frontend + Backend)
+
+1. **Start the backend server:**
+   ```bash
+   npm run dev
+   ```
+
+2. **Start the frontend dev server:**
+   ```bash
+   npm run dev:client
+   ```
+
+3. **Create a session:**
+   ```bash
+   npm run start-session -- \
+     --input-lang en \
+     --target-lang el \
+     --session-name "AI Panel" \
+     --terms "Soniox,WCAG,LLM"
+   ```
+
+4. **Open the Panel Capture URL** on the machine with the microphone (e.g., `http://localhost:5173/panel/{sessionId}`)
+
+5. **Share the Audience URL** with attendees or display the QR code (e.g., `http://localhost:5173/session/{sessionId}`)
+
+6. **Click "Start Streaming"** on the Panel page and grant microphone permission
+
+### Production Build
+
+```bash
+# Build both server and client
+npm run build
+
+# Start production server
+npm run start
+```
+
+### Backend Only (Terminal Output)
 
 1. **Start the server:**
    ```bash
@@ -146,15 +199,32 @@ The STT service layer is designed to be provider-agnostic:
 ### WebSocket Protocol
 
 **Panel → Server:**
-- `start_streaming`: Begin STT session
+- `start_streaming`: Begin STT session (includes `audioFormat`: `webm_opus` or `pcm_s16le`)
 - `stop_streaming`: End STT session
-- `audio_chunk`: Base64-encoded PCM audio
+- `audio_chunk`: Base64-encoded audio (for JSON mode)
+- Binary frames: Direct audio chunks (for binary mode)
 
 **Server → Audience:**
 - `state`: Initial session state with recent tokens
 - `tokens`: Incremental token updates
 - `utterance_finalized`: Complete utterance
 - `session_ended`: Session has ended
+
+### Frontend Pages
+
+**Panel Capture Page** (`/panel/:sessionId`)
+- Audio level visualization
+- Start/Stop streaming controls
+- Session info display
+- Audience URL sharing
+
+**Audience Page** (`/session/:sessionId`)
+- Live caption display with speaker labels
+- Settings panel:
+  - Display mode: Original, Translation, Both
+  - Caption mode: Show live updates or final only
+  - Font size: Small, Medium, Large
+- Auto-reconnect on disconnect
 
 ### Token Types
 
@@ -167,8 +237,23 @@ Tokens from Soniox include:
 ## Development Stages
 
 - [x] **Stage 1**: Backend server with terminal output
-- [ ] **Stage 2**: Web frontend (audience + panel capture)
+- [x] **Stage 2**: Web frontend (audience + panel capture)
 - [ ] **Stage 3**: Docker deployment
+
+## Scripts
+
+| Script | Description |
+|--------|-------------|
+| `npm run dev` | Start backend dev server |
+| `npm run dev:client` | Start frontend dev server |
+| `npm run dev:all` | Start both servers concurrently |
+| `npm run build` | Build both server and client |
+| `npm run start` | Run production server |
+| `npm run start-session` | Create new session via CLI |
+| `npm run test-soniox` | Test Soniox connection |
+| `npm run db:push` | Push Prisma schema to database |
+| `npm run db:studio` | Open Prisma Studio |
+| `npm run client:install` | Install client dependencies |
 
 ## License
 

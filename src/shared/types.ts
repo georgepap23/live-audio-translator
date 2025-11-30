@@ -67,8 +67,8 @@ export interface SttResponse {
 
 // Panel → Server messages
 export type PanelToServerMessage =
-  | { type: 'audio_chunk'; sessionId: string; chunk: string } // base64 PCM
-  | { type: 'start_streaming'; sessionId: string }
+  | { type: 'audio_chunk'; sessionId: string; chunk: string } // base64 audio
+  | { type: 'start_streaming'; sessionId: string; audioFormat?: string } // audioFormat: webm_opus, pcm_s16le
   | { type: 'stop_streaming'; sessionId: string };
 
 // Server → Panel messages

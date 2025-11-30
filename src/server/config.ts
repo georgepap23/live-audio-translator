@@ -12,6 +12,10 @@ export const config = {
   port: parseInt(process.env.PORT || '3000', 10),
   host: process.env.HOST || 'localhost',
   appUrl: process.env.APP_URL || `http://localhost:${process.env.PORT || '3000'}`,
+  // Frontend URL - defaults to Vite dev server in development, same as appUrl in production
+  frontendUrl: process.env.FRONTEND_URL || (process.env.NODE_ENV === 'production' 
+    ? (process.env.APP_URL || `http://localhost:${process.env.PORT || '3000'}`)
+    : 'http://localhost:5173'),
 
   // Soniox
   soniox: {

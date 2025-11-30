@@ -9,12 +9,17 @@ import express from 'express';
 import { createServer } from 'http';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { IncomingMessage } from 'http';
+import { fileURLToPath } from 'url';
+import { dirname, join } from 'path';
 import { config, validateConfig } from './config.js';
 import { connectDatabase } from './db/client.js';
 import { validateSttProvider } from './services/stt/index.js';
 import { sessionsRouter } from './routes/sessions.js';
 import { handlePanelSocket } from './websocket/panel-socket.js';
 import { handleAudienceSocket } from './websocket/audience-socket.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
 
 // Validate configuration
 validateConfig();
@@ -24,6 +29,22 @@ validateSttProvider();
 const app = express();
 app.use(express.json());
 
+// CORS middleware for development (frontend on different port)
+app.use((_req, res, next) => {
+  res.header('Access-Control-Allow-Origin', '*');
+  res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept');
+  if (_req.method === 'OPTIONS') {
+    res.sendStatus(200);
+  } else {
+    next();
+  }
+});
+
+// Serve static files in production
+const clientDistPath = join(__dirname, '../client');
+app.use(express.static(clientDistPath));
+
 // Health check endpoint
 app.get('/health', (_req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
@@ -31,6 +52,11 @@ app.get('/health', (_req, res) => {
 
 // API routes
 app.use('/api/sessions', sessionsRouter);
+
+// SPA fallback - serve index.html for client-side routes
+app.get(['/', '/session/*', '/panel/*'], (_req, res) => {
+  res.sendFile(join(clientDistPath, 'index.html'));
+});
 
 // Create HTTP server
 const server = createServer(app);

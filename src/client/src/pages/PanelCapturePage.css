@@ -1,0 +1,186 @@
+/* Panel Capture Page Styles */
+
+.panel-page {
+  min-height: 100vh;
+  background: var(--color-bg-primary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-lg);
+}
+
+.panel-container {
+  width: 100%;
+  max-width: 600px;
+  background: var(--color-bg-secondary);
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--color-bg-tertiary);
+  overflow: hidden;
+}
+
+.panel-header {
+  padding: var(--space-xl);
+  text-align: center;
+  background: linear-gradient(180deg, var(--color-bg-tertiary) 0%, var(--color-bg-secondary) 100%);
+  border-bottom: 1px solid var(--color-bg-tertiary);
+}
+
+.panel-header h1 {
+  font-size: 1.5rem;
+  color: var(--color-text-secondary);
+  margin-bottom: var(--space-md);
+}
+
+.session-info h2 {
+  font-size: 1.75rem;
+  margin-bottom: var(--space-sm);
+}
+
+.session-meta {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-sm);
+  color: var(--color-text-secondary);
+  font-size: 0.875rem;
+}
+
+.panel-main {
+  padding: var(--space-xl);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xl);
+}
+
+/* Status Section */
+.status-section {
+  display: flex;
+  justify-content: center;
+}
+
+/* Audio Meter */
+.audio-meter-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+}
+
+.audio-meter-section label {
+  font-size: 0.875rem;
+  color: var(--color-text-secondary);
+}
+
+.audio-meter {
+  height: 1rem;
+  background: var(--color-bg-tertiary);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.audio-meter-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--color-accent-success) 0%, var(--color-accent-warning) 70%, var(--color-accent-error) 100%);
+  transition: width 50ms ease-out;
+  border-radius: var(--radius-md);
+}
+
+/* Controls */
+.controls-section {
+  display: flex;
+  justify-content: center;
+}
+
+.control-btn {
+  min-width: 200px;
+}
+
+.btn-icon {
+  font-size: 1.25rem;
+}
+
+/* Error Banner */
+.error-banner {
+  background: rgba(239, 68, 68, 0.1);
+  border: 1px solid var(--color-accent-error);
+  border-radius: var(--radius-md);
+  padding: var(--space-md);
+  color: var(--color-accent-error);
+  text-align: center;
+}
+
+.error-message {
+  text-align: center;
+  padding: var(--space-2xl);
+}
+
+.error-message h2 {
+  color: var(--color-accent-error);
+  margin-bottom: var(--space-md);
+}
+
+.error-message p {
+  margin-bottom: var(--space-lg);
+}
+
+/* Instructions */
+.instructions-section {
+  background: var(--color-bg-tertiary);
+  border-radius: var(--radius-md);
+  padding: var(--space-lg);
+}
+
+.instructions-section h3 {
+  font-size: 1rem;
+  margin-bottom: var(--space-md);
+  color: var(--color-text-secondary);
+}
+
+.instructions-section ol {
+  list-style: decimal;
+  margin-left: var(--space-lg);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+}
+
+.instructions-section li {
+  color: var(--color-text-secondary);
+  font-size: 0.875rem;
+}
+
+/* Audience Link */
+.audience-link-section {
+  background: var(--color-bg-tertiary);
+  border-radius: var(--radius-md);
+  padding: var(--space-lg);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+}
+
+.audience-link-section h3 {
+  font-size: 1rem;
+  color: var(--color-text-secondary);
+}
+
+.audience-url {
+  display: block;
+  padding: var(--space-md);
+  background: var(--color-bg-primary);
+  border-radius: var(--radius-md);
+  word-break: break-all;
+  font-size: 0.875rem;
+}
+
+/* Responsive */
+@media (max-width: 480px) {
+  .panel-page {
+    padding: 0;
+  }
+  
+  .panel-container {
+    border-radius: 0;
+    min-height: 100vh;
+  }
+}
+

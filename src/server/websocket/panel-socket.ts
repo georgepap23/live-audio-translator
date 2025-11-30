@@ -41,33 +41,42 @@ export function handlePanelSocket(ws: WebSocket, request: IncomingMessage): void
   // Handle messages
   ws.on('message', async (data: Buffer | string) => {
     try {
-      // Check if it's binary audio data
-      if (Buffer.isBuffer(data)) {
-        // Direct binary audio chunk
-        sessionManager.sendAudio(sessionId, data);
-        return;
-      }
+      // Convert to string for inspection
+      const dataStr = Buffer.isBuffer(data) ? data.toString('utf8') : data;
+      
+      // Try to parse as JSON first (control messages)
+      // JSON messages start with '{' character
+      if (dataStr.startsWith('{')) {
+        console.log(`[PanelSocket] Received JSON message for session ${sessionId}:`, dataStr);
+        const message = JSON.parse(dataStr) as PanelToServerMessage;
 
-      // Parse JSON message
-      const message = JSON.parse(data.toString()) as PanelToServerMessage;
+        switch (message.type) {
+          case 'start_streaming':
+            console.log(`[PanelSocket] Processing start_streaming for session ${sessionId}`);
+            // Audio format: pcm_s16le is required by Soniox real-time API
+            const audioFormat = (message as { audioFormat?: string }).audioFormat || 'pcm_s16le';
+            await handleStartStreaming(ws, sessionId, audioFormat);
+            break;
 
-      switch (message.type) {
-        case 'start_streaming':
-          await handleStartStreaming(ws, sessionId);
-          break;
+          case 'stop_streaming':
+            console.log(`[PanelSocket] Processing stop_streaming for session ${sessionId}`);
+            await handleStopStreaming(ws, sessionId);
+            break;
 
-        case 'stop_streaming':
-          await handleStopStreaming(ws, sessionId);
-          break;
+          case 'audio_chunk':
+            // Base64 encoded audio chunk
+            const audioBuffer = Buffer.from(message.chunk, 'base64');
+            sessionManager.sendAudio(sessionId, audioBuffer);
+            break;
 
-        case 'audio_chunk':
-          // Base64 encoded audio chunk
-          const audioBuffer = Buffer.from(message.chunk, 'base64');
-          sessionManager.sendAudio(sessionId, audioBuffer);
-          break;
-
-        default:
-          console.warn(`[PanelSocket] Unknown message type:`, message);
+          default:
+            console.warn(`[PanelSocket] Unknown message type:`, message);
+        }
+      } else {
+        // Binary audio data
+        if (Buffer.isBuffer(data)) {
+          sessionManager.sendAudio(sessionId, data);
+        }
       }
     } catch (error) {
       console.error(`[PanelSocket] Error handling message:`, error);
@@ -88,11 +97,15 @@ export function handlePanelSocket(ws: WebSocket, request: IncomingMessage): void
 /**
  * Handle start streaming request
  */
-async function handleStartStreaming(ws: WebSocket, sessionId: string): Promise<void> {
+async function handleStartStreaming(
+  ws: WebSocket, 
+  sessionId: string,
+  audioFormat: string = 'webm_opus'
+): Promise<void> {
   try {
-    await sessionManager.startStreaming(sessionId, ws);
+    await sessionManager.startStreaming(sessionId, ws, audioFormat);
     sendMessage(ws, { type: 'streaming_started' });
-    console.log(`[PanelSocket] Streaming started for session ${sessionId}`);
+    console.log(`[PanelSocket] Streaming started for session ${sessionId} (format: ${audioFormat})`);
   } catch (error) {
     console.error(`[PanelSocket] Failed to start streaming:`, error);
     sendError(ws, error instanceof Error ? error.message : 'Failed to start streaming');
