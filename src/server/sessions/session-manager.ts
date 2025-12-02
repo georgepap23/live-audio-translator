@@ -21,6 +21,24 @@ import type {
   ServerToAudienceMessage,
   TranslationType,
 } from '../../shared/types.js';
+import { metricsCollector, MetricStages } from '../metrics/metrics-collector.js';
+
+/**
+ * Dialogue turn - a single "card" in the conversation
+ * When speaker changes, a new turn is created
+ */
+interface DialogueTurn {
+  id: string;
+  speakerId: string;
+  speakerLabel: string;
+  speakerColor: string;
+  messages: Array<{
+    id: string;
+    originalText: string;
+    translatedText: string;
+    timestamp: number;
+  }>;
+}
 
 /**
  * Active session state
@@ -43,7 +61,7 @@ interface ActiveSession {
   audienceClients: Set<WebSocket>;
   panelClient: WebSocket | null;
   
-  // Token buffers
+  // Token buffers (for processing)
   finalTokens: SttToken[];
   pendingTokens: SttToken[];
   
@@ -52,6 +70,10 @@ interface ActiveSession {
   
   // Speaker tracking
   speakers: Map<string, { id: string; displayName: string; color: string }>;
+  
+  // IN-MEMORY dialogue buffer - keeps conversation turns for new/refreshing clients
+  dialogueBuffer: DialogueTurn[];
+  lastSpeakerId: string | null;
 }
 
 /**
@@ -128,6 +150,8 @@ class SessionManager extends EventEmitter {
       pendingTokens: [],
       utteranceBuffer: [],
       speakers: new Map(),
+      dialogueBuffer: [],
+      lastSpeakerId: null,
     };
 
     this.sessions.set(dbSession.id, activeSession);
@@ -283,81 +307,258 @@ class SessionManager extends EventEmitter {
 
   /**
    * Handle tokens from STT provider
+   * 
+   * CRITICAL PATH OPTIMIZATION:
+   * 1. Process speaker info in-memory (synchronous, needed for broadcast)
+   * 2. Update in-memory token buffers (synchronous)
+   * 3. Broadcast to audience FIRST (critical path - lowest latency)
+   * 4. Defer all database operations to async (fire-and-forget)
    */
-  private async handleTokens(sessionId: string, tokens: SttToken[]): Promise<void> {
+  private handleTokens(sessionId: string, tokens: SttToken[]): void {
     const session = this.sessions.get(sessionId);
     if (!session) return;
 
-    // Process speaker information
+    // METRICS: Start timing backend processing
+    const backendStartTime = performance.now();
+
+    // ========================================================================
+    // STEP 1: Process speaker information IN-MEMORY (synchronous)
+    // This is needed for broadcast but we defer DB write
+    // ========================================================================
+    const newSpeakers: Array<{ sonioxLabel: string; displayName: string; color: string }> = [];
+    
     for (const token of tokens) {
       if (token.speaker && !session.speakers.has(token.speaker)) {
         const speakerIndex = session.speakers.size;
-        // Soniox speaker labels are "1", "2", "3", etc. (1-indexed)
-        // So we use them directly without adding 1
         const speakerNumber = parseInt(token.speaker) || (speakerIndex + 1);
         const speaker = {
-          id: token.speaker, // Temporary: will be replaced with database UUID
+          id: token.speaker, // Temporary ID, will be updated by async DB write
           displayName: `Speaker ${speakerNumber}`,
           color: SPEAKER_COLORS[speakerIndex % SPEAKER_COLORS.length],
         };
         session.speakers.set(token.speaker, speaker);
-
-        // Create speaker in database
-        try {
-          const dbSpeaker = await prisma.speaker.create({
-            data: {
-              sessionId,
-              sonioxSpeakerLabel: token.speaker,
-              displayName: speaker.displayName,
-              color: speaker.color,
-            },
-          });
-          // Update the Map with the database UUID
-          session.speakers.set(token.speaker, {
-            id: dbSpeaker.id, // Store database UUID, not Soniox label
-            displayName: speaker.displayName,
-            color: speaker.color,
-          });
-        } catch (error) {
-          // If it's a duplicate, fetch the existing speaker
-          if (error instanceof Error && error.message.includes('Unique constraint')) {
-            try {
-              const existingSpeaker = await prisma.speaker.findUnique({
-                where: {
-                  sessionId_sonioxSpeakerLabel: {
-                    sessionId,
-                    sonioxSpeakerLabel: token.speaker,
-                  },
-                },
-              });
-              if (existingSpeaker) {
-                session.speakers.set(token.speaker, {
-                  id: existingSpeaker.id,
-                  displayName: existingSpeaker.displayName || speaker.displayName,
-                  color: existingSpeaker.color || speaker.color,
-                });
-              }
-            } catch (fetchError) {
-              console.error(`[SessionManager] Failed to fetch existing speaker:`, fetchError);
-            }
-          } else {
-            console.error(`[SessionManager] Failed to create speaker:`, error);
-          }
-        }
+        newSpeakers.push({
+          sonioxLabel: token.speaker,
+          displayName: speaker.displayName,
+          color: speaker.color,
+        });
       }
     }
 
-    // Update token buffers
+    // ========================================================================
+    // STEP 2: Update in-memory token buffers (synchronous)
+    // ========================================================================
     const finalTokens = tokens.filter(t => t.isFinal);
     const pendingTokens = tokens.filter(t => !t.isFinal);
 
     session.finalTokens.push(...finalTokens);
     session.pendingTokens = pendingTokens;
 
-    // Store final tokens in database and accumulate for utterances
-    if (finalTokens.length > 0) {
-      try {
-        // Create tokens in database
+    // Check for <end> token and prepare utterance finalization
+    const hasEndToken = finalTokens.some(t => t.text === '<end>');
+    const tokensForBuffer = finalTokens.filter(t => t.text !== '<end>');
+    session.utteranceBuffer.push(...tokensForBuffer);
+    
+    // Capture buffer for async finalization before clearing
+    const utteranceTokensToFinalize = hasEndToken && session.utteranceBuffer.length > 0
+      ? [...session.utteranceBuffer]
+      : null;
+    
+    if (hasEndToken) {
+      session.utteranceBuffer = []; // Clear buffer immediately
+    }
+
+    // ========================================================================
+    // STEP 2.5: Update dialogue buffer (for new/refreshing clients)
+    // ========================================================================
+    this.updateDialogueBuffer(session, finalTokens);
+
+    // ========================================================================
+    // STEP 3: BROADCAST TO AUDIENCE FIRST (critical path - lowest latency)
+    // ========================================================================
+    this.broadcastToAudience(sessionId, {
+      type: 'tokens',
+      tokens,
+    });
+
+    // METRICS: Record backend processing time (includes broadcast)
+    const backendEndTime = performance.now();
+    metricsCollector.recordMeasurement(
+      sessionId, 
+      MetricStages.BACKEND_PROCESSING, 
+      backendEndTime - backendStartTime
+    );
+
+    // Emit event (for debugging/logging)
+    this.emit('tokens', sessionId, tokens);
+
+    // Log to terminal for debugging
+    this.logTokensToTerminal(sessionId, tokens);
+
+    // ========================================================================
+    // STEP 4: DEFER DATABASE OPERATIONS (async, fire-and-forget)
+    // These run in the background and don't block the critical path
+    // ========================================================================
+    this.persistTokensAsync(sessionId, finalTokens, newSpeakers, utteranceTokensToFinalize);
+  }
+
+  /**
+   * Update the in-memory dialogue buffer with new tokens
+   * This maintains conversation turns for new/refreshing clients
+   */
+  private updateDialogueBuffer(session: ActiveSession, finalTokens: SttToken[]): void {
+    if (finalTokens.length === 0) return;
+
+    // Group tokens by speaker and translation status
+    const speakerGroups = new Map<string, { original: string[]; translated: string[] }>();
+    
+    for (const token of finalTokens) {
+      if (token.text === '<end>') continue;
+      
+      const speakerId = token.speaker || 'unknown';
+      if (speakerId === 'unknown') continue;
+      
+      if (!speakerGroups.has(speakerId)) {
+        speakerGroups.set(speakerId, { original: [], translated: [] });
+      }
+      
+      const group = speakerGroups.get(speakerId)!;
+      if (token.translationStatus === 'TRANSLATION') {
+        group.translated.push(token.text);
+      } else {
+        group.original.push(token.text);
+      }
+    }
+
+    // Process each speaker's tokens
+    for (const [speakerId, group] of speakerGroups) {
+      const originalText = group.original.join('').trim();
+      const translatedText = group.translated.join('').trim();
+      
+      if (!originalText && !translatedText) continue;
+
+      // Get speaker info
+      const speakerInfo = session.speakers.get(speakerId);
+      const speakerLabel = speakerInfo?.displayName || `Speaker ${parseInt(speakerId) || 1}`;
+      const speakerColor = speakerInfo?.color || SPEAKER_COLORS[0];
+
+      const lastTurn = session.dialogueBuffer[session.dialogueBuffer.length - 1];
+      const messageId = `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+
+      // Case 1: Only translation - update last message of same speaker
+      if (!originalText && translatedText && lastTurn && lastTurn.speakerId === speakerId) {
+        const lastMsg = lastTurn.messages[lastTurn.messages.length - 1];
+        if (lastMsg && !lastMsg.translatedText) {
+          lastMsg.translatedText = translatedText;
+          continue;
+        }
+      }
+
+      // Case 2: Same speaker as last turn - append to that turn
+      if (lastTurn && lastTurn.speakerId === speakerId && originalText) {
+        const lastMsg = lastTurn.messages[lastTurn.messages.length - 1];
+        
+        // Skip duplicate
+        if (lastMsg && lastMsg.originalText === originalText) {
+          if (translatedText && !lastMsg.translatedText) {
+            lastMsg.translatedText = translatedText;
+          }
+          continue;
+        }
+        
+        // Append new message to existing turn
+        lastTurn.messages.push({
+          id: messageId,
+          originalText,
+          translatedText,
+          timestamp: Date.now(),
+        });
+      }
+      // Case 3: Different speaker (or no turns) - create NEW turn
+      else if (originalText) {
+        const turnId = `turn-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+        session.dialogueBuffer.push({
+          id: turnId,
+          speakerId,
+          speakerLabel,
+          speakerColor,
+          messages: [{
+            id: messageId,
+            originalText,
+            translatedText,
+            timestamp: Date.now(),
+          }],
+        });
+        session.lastSpeakerId = speakerId;
+      }
+    }
+
+    // Limit buffer size (keep last ~100 turns to prevent memory bloat)
+    const MAX_DIALOGUE_TURNS = 100;
+    if (session.dialogueBuffer.length > MAX_DIALOGUE_TURNS) {
+      session.dialogueBuffer = session.dialogueBuffer.slice(-MAX_DIALOGUE_TURNS);
+    }
+  }
+
+  /**
+   * Persist tokens to database asynchronously (fire-and-forget)
+   * This runs in the background and doesn't block the critical path
+   */
+  private async persistTokensAsync(
+    sessionId: string,
+    finalTokens: SttToken[],
+    newSpeakers: Array<{ sonioxLabel: string; displayName: string; color: string }>,
+    utteranceTokensToFinalize: SttToken[] | null
+  ): Promise<void> {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+
+    try {
+      // Create new speakers in database (in parallel if multiple)
+      if (newSpeakers.length > 0) {
+        await Promise.all(newSpeakers.map(async (speaker) => {
+          try {
+            const dbSpeaker = await prisma.speaker.create({
+              data: {
+                sessionId,
+                sonioxSpeakerLabel: speaker.sonioxLabel,
+                displayName: speaker.displayName,
+                color: speaker.color,
+              },
+            });
+            // Update the Map with the database UUID
+            session.speakers.set(speaker.sonioxLabel, {
+              id: dbSpeaker.id,
+              displayName: speaker.displayName,
+              color: speaker.color,
+            });
+          } catch (error) {
+            // If it's a duplicate, fetch the existing speaker
+            if (error instanceof Error && error.message.includes('Unique constraint')) {
+              const existingSpeaker = await prisma.speaker.findUnique({
+                where: {
+                  sessionId_sonioxSpeakerLabel: {
+                    sessionId,
+                    sonioxSpeakerLabel: speaker.sonioxLabel,
+                  },
+                },
+              });
+              if (existingSpeaker) {
+                session.speakers.set(speaker.sonioxLabel, {
+                  id: existingSpeaker.id,
+                  displayName: existingSpeaker.displayName || speaker.displayName,
+                  color: existingSpeaker.color || speaker.color,
+                });
+              }
+            } else {
+              console.error(`[SessionManager] Failed to create speaker:`, error);
+            }
+          }
+        }));
+      }
+
+      // Store final tokens in database
+      if (finalTokens.length > 0) {
         await prisma.token.createMany({
           data: finalTokens.map(token => ({
             sessionId,
@@ -371,40 +572,21 @@ class SessionManager extends EventEmitter {
             confidence: token.confidence ?? null,
             speakerId: token.speaker ? session.speakers.get(token.speaker)?.id : null,
           })),
-          skipDuplicates: true, // Skip if token already exists
+          skipDuplicates: true,
         });
-        
-        // Accumulate tokens in utterance buffer
-        // Filter out <end> tokens from buffer but check if we should finalize
-        const hasEndToken = finalTokens.some(t => t.text === '<end>');
-        const tokensForBuffer = finalTokens.filter(t => t.text !== '<end>');
-        session.utteranceBuffer.push(...tokensForBuffer);
-        
-        // When we see <end>, finalize the buffered utterance
-        if (hasEndToken && session.utteranceBuffer.length > 0) {
-          await this.finalizeUtterances(sessionId, session.utteranceBuffer);
-          session.utteranceBuffer = []; // Clear buffer after finalizing
-        }
-      } catch (error) {
-        console.error(`[SessionManager] Failed to store tokens:`, error);
-        // Log the full error for debugging
-        if (error instanceof Error) {
-          console.error(`[SessionManager] Error details:`, error.message, error.stack);
-        }
+      }
+
+      // Finalize utterances if needed
+      if (utteranceTokensToFinalize) {
+        await this.finalizeUtterances(sessionId, utteranceTokensToFinalize);
+      }
+    } catch (error) {
+      // Log but don't throw - this is fire-and-forget
+      console.error(`[SessionManager] Async DB error for session ${sessionId}:`, error);
+      if (error instanceof Error) {
+        console.error(`[SessionManager] Error details:`, error.message);
       }
     }
-
-    // Broadcast to audience clients
-    this.broadcastToAudience(sessionId, {
-      type: 'tokens',
-      tokens,
-    });
-
-    // Emit event
-    this.emit('tokens', sessionId, tokens);
-
-    // Log to terminal for debugging
-    this.logTokensToTerminal(sessionId, tokens);
   }
 
   /**
@@ -580,6 +762,10 @@ class SessionManager extends EventEmitter {
 
   /**
    * Add audience client to session
+   * 
+   * SIMPLE APPROACH:
+   * Send the in-memory dialogue buffer immediately - maintains dialogue flow
+   * No database fetching, just in-memory buffer with proper turn tracking
    */
   addAudienceClient(sessionId: string, client: WebSocket): void {
     const session = this.sessions.get(sessionId);
@@ -590,7 +776,7 @@ class SessionManager extends EventEmitter {
     session.audienceClients.add(client);
     console.log(`[SessionManager] Audience client added to session ${sessionId} (total: ${session.audienceClients.size})`);
 
-    // Send initial state
+    // Send initial state with dialogue buffer (maintains conversation turn order)
     const initialState: ServerToAudienceMessage = {
       type: 'state',
       session: {
@@ -607,10 +793,14 @@ class SessionManager extends EventEmitter {
           ? session.dbSession.contextTerms as string[]
           : [],
       },
-      recentTokens: [...session.finalTokens.slice(-100), ...session.pendingTokens],
+      // Send dialogue buffer (pre-formatted conversation turns) for immediate display
+      dialogueBuffer: session.dialogueBuffer,
+      // Also send pending tokens for any in-progress speech
+      recentTokens: session.pendingTokens,
     };
 
     client.send(JSON.stringify(initialState));
+    console.log(`[SessionManager] Sent ${session.dialogueBuffer.length} dialogue turns to new client`);
   }
 
   /**

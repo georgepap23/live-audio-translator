@@ -157,3 +157,32 @@ enum TranslationStatus {
   TRANSLATION // Translated token
 }
 
+// Metrics snapshot - stores latency metrics for analysis
+model Metrics {
+  id              String   @id @default(uuid())
+  sessionId       String
+  
+  // Duration of the session when metrics were captured
+  durationMs      Int
+  
+  // Aggregated metrics per stage (stored as JSON)
+  stages          Json     // Array of StageMetrics objects
+  
+  // Summary metrics
+  totalSamples    Int
+  avgEndToEndLatency    Float
+  avgSonioxLatency      Float
+  avgBackendLatency     Float
+  avgFrontendLatency    Float
+  
+  // Metadata
+  label           String?  // Optional label for the metrics (e.g., "baseline", "optimized-v1")
+  notes           String?  // Optional notes about this metrics snapshot
+  
+  createdAt       DateTime @default(now())
+  
+  @@index([sessionId])
+  @@index([createdAt])
+  @@index([label])
+}
+

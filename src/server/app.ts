@@ -17,6 +17,8 @@ import { validateSttProvider } from './services/stt/index.js';
 import { sessionsRouter } from './routes/sessions.js';
 import { handlePanelSocket } from './websocket/panel-socket.js';
 import { handleAudienceSocket } from './websocket/audience-socket.js';
+import { metricsCollector } from './metrics/metrics-collector.js';
+import { prisma } from './db/client.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -52,6 +54,108 @@ app.get('/health', (_req, res) => {
 
 // API routes
 app.use('/api/sessions', sessionsRouter);
+
+// Metrics API endpoints
+app.get('/api/metrics', (_req, res) => {
+  const sessions = metricsCollector.listSessions();
+  res.json({ 
+    sessions,
+    count: sessions.length,
+  });
+});
+
+app.get('/api/metrics/:sessionId', async (req, res) => {
+  const metrics = metricsCollector.getMetrics(req.params.sessionId);
+  if (!metrics) {
+    res.status(404).json({ error: 'No metrics found for session' });
+    return;
+  }
+  
+  // Check if user wants to save to database
+  const save = req.query.save === 'true';
+  const label = req.query.label as string | undefined;
+  const notes = req.query.notes as string | undefined;
+  
+  if (save) {
+    try {
+      const savedMetrics = await prisma.metrics.create({
+        data: {
+          sessionId: metrics.sessionId,
+          durationMs: metrics.durationMs,
+          stages: metrics.stages,
+          totalSamples: metrics.summary.totalSamples,
+          avgEndToEndLatency: metrics.summary.avgEndToEndLatency,
+          avgSonioxLatency: metrics.summary.avgSonioxLatency,
+          avgBackendLatency: metrics.summary.avgBackendLatency,
+          avgFrontendLatency: metrics.summary.avgFrontendLatency,
+          label: label || null,
+          notes: notes || null,
+        },
+      });
+      console.log(`[Metrics] Saved metrics ${savedMetrics.id} for session ${metrics.sessionId}`);
+      res.json({
+        ...metrics,
+        saved: true,
+        savedId: savedMetrics.id,
+        label: label || null,
+      });
+    } catch (error) {
+      console.error('[Metrics] Failed to save metrics:', error);
+      res.status(500).json({ 
+        error: 'Failed to save metrics to database',
+        metrics, // Still return the metrics even if save failed
+      });
+    }
+  } else {
+    res.json(metrics);
+  }
+});
+
+app.get('/api/metrics/:sessionId1/compare/:sessionId2', (req, res) => {
+  const comparison = metricsCollector.compare(
+    req.params.sessionId1,
+    req.params.sessionId2
+  );
+  if (!comparison) {
+    res.status(404).json({ error: 'One or both sessions not found' });
+    return;
+  }
+  res.json(comparison);
+});
+
+// Get saved metrics from database
+app.get('/api/metrics-history', async (_req, res) => {
+  try {
+    const savedMetrics = await prisma.metrics.findMany({
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+    });
+    res.json({ 
+      metrics: savedMetrics,
+      count: savedMetrics.length,
+    });
+  } catch (error) {
+    console.error('[Metrics] Failed to fetch saved metrics:', error);
+    res.status(500).json({ error: 'Failed to fetch saved metrics' });
+  }
+});
+
+// Get specific saved metrics by ID
+app.get('/api/metrics-history/:id', async (req, res) => {
+  try {
+    const savedMetrics = await prisma.metrics.findUnique({
+      where: { id: req.params.id },
+    });
+    if (!savedMetrics) {
+      res.status(404).json({ error: 'Saved metrics not found' });
+      return;
+    }
+    res.json(savedMetrics);
+  } catch (error) {
+    console.error('[Metrics] Failed to fetch saved metrics:', error);
+    res.status(500).json({ error: 'Failed to fetch saved metrics' });
+  }
+});
 
 // SPA fallback - serve index.html for client-side routes
 app.get(['/', '/session/*', '/panel/*'], (_req, res) => {
@@ -110,6 +214,7 @@ async function start(): Promise<void> {
       console.log('║    POST /api/sessions        - Create session              ║');
       console.log('║    GET  /api/sessions/:id    - Get session                 ║');
       console.log('║    POST /api/sessions/:id/end - End session                ║');
+      console.log('║    GET  /api/metrics/:id     - Get session metrics         ║');
       console.log('╚════════════════════════════════════════════════════════════╝');
       console.log('');
     });

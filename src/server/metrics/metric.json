@@ -1,0 +1,21 @@
+{
+  "sessionId": "d39d0205-5374-4192-a97e-7e4cd69cca7c",
+  "durationMs": 112713,
+  "stages": [
+    {
+      "stage": "backend_processing",
+      "avgMs": 0.29,
+      "minMs": 0.04,
+      "maxMs": 3.62,
+      "count": 386,
+      "currentMs": 0.11
+    }
+  ],
+  "summary": {
+    "totalSamples": 386,
+    "avgEndToEndLatency": 0,
+    "avgSonioxLatency": 0,
+    "avgBackendLatency": 0.29,
+    "avgFrontendLatency": 0
+  }
+}

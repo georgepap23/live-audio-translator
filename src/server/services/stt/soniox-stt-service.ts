@@ -19,6 +19,7 @@ import WebSocket from 'ws';
 import { config } from '../../config.js';
 import type { SttSessionConfig, SttToken, TranslationStatus } from '../../../shared/types.js';
 import type { SttProvider, SttSession } from './stt-provider.js';
+import { metricsCollector, MetricStages } from '../../metrics/metrics-collector.js';
 
 /**
  * Soniox WebSocket configuration message format
@@ -81,6 +82,10 @@ class SonioxSttSession extends EventEmitter implements SttSession {
   private _isConnected = false;
   private configSent = false;
   private readonly sessionConfig: SttSessionConfig;
+  
+  // Metrics tracking
+  private lastAudioFinalProcMs = 0;  // Track previous value to calculate delta
+  private lastTokenReceiveTime = 0;   // Track when we last received tokens
 
   constructor(sessionConfig: SttSessionConfig) {
     super();
@@ -219,7 +224,53 @@ class SonioxSttSession extends EventEmitter implements SttSession {
 
       // Handle tokens
       if (response.tokens && response.tokens.length > 0) {
+        const tokenReceiveTime = performance.now();
         const tokens = this.convertTokens(response.tokens);
+        
+        // METRICS: Record Soniox processing latency
+        // Method 1: Use delta of audio_final_proc_ms (represents audio chunk processing time)
+        if (response.audio_final_proc_ms !== undefined && response.audio_final_proc_ms > 0) {
+          const deltaMs = response.audio_final_proc_ms - this.lastAudioFinalProcMs;
+          if (deltaMs > 0 && deltaMs < 10000) { // Sanity check: delta should be reasonable
+            metricsCollector.recordMeasurement(
+              this.sessionId,
+              MetricStages.SONIOX_PROCESSING,
+              deltaMs
+            );
+          }
+          this.lastAudioFinalProcMs = response.audio_final_proc_ms;
+        } else {
+          // Debug: Log when audio_final_proc_ms is missing (first few times only)
+          if (this.lastAudioFinalProcMs === 0 && Math.random() < 0.1) { // Log ~10% of the time
+            console.log(`[Soniox Metrics] audio_final_proc_ms not available in response. Using token_batch_interval as proxy.`);
+          }
+        }
+        
+        // Method 2: Use audio_total_proc_ms as alternative (if audio_final_proc_ms not available)
+        // This represents total audio processed so far, so we track the delta
+        if (response.audio_total_proc_ms !== undefined && response.audio_total_proc_ms > 0) {
+          // Only use this if we don't have audio_final_proc_ms
+          if (!response.audio_final_proc_ms || response.audio_final_proc_ms === 0) {
+            // We'd need to track lastAudioTotalProcMs, but for now let's use the value directly
+            // as a proxy for processing time (not ideal, but better than nothing)
+            // Actually, let's skip this as it's cumulative and not per-batch
+          }
+        }
+        
+        // Method 3: Track time between token batches (real-world latency)
+        // This is what we're actually seeing in the metrics (token_batch_interval)
+        if (this.lastTokenReceiveTime > 0) {
+          const timeSinceLastBatch = tokenReceiveTime - this.lastTokenReceiveTime;
+          // Only record if reasonable (< 10 seconds, to filter out pauses in speech)
+          if (timeSinceLastBatch < 10000) {
+            metricsCollector.recordMeasurement(
+              this.sessionId,
+              'token_batch_interval',
+              timeSinceLastBatch
+            );
+          }
+        }
+        this.lastTokenReceiveTime = tokenReceiveTime;
         
         // Log token summary for debugging
         const finalCount = tokens.filter(t => t.isFinal).length;

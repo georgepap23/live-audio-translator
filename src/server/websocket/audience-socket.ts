@@ -9,6 +9,7 @@ import type WebSocket from 'ws';
 import type { IncomingMessage } from 'http';
 import { sessionManager } from '../sessions/session-manager.js';
 import type { AudienceToServerMessage, ServerToAudienceMessage } from '../../shared/types.js';
+import { metricsCollector } from '../metrics/metrics-collector.js';
 
 /**
  * Handle audience WebSocket connection
@@ -48,6 +49,17 @@ export function handleAudienceSocket(ws: WebSocket, request: IncomingMessage): v
           if (subscribedSessionId) {
             sessionManager.removeAudienceClient(subscribedSessionId, ws);
             subscribedSessionId = null;
+          }
+          break;
+
+        case 'metrics':
+          // Record frontend metrics
+          if (subscribedSessionId && message.stage && typeof message.latencyMs === 'number') {
+            metricsCollector.recordMeasurement(
+              subscribedSessionId,
+              message.stage,
+              message.latencyMs
+            );
           }
           break;
 

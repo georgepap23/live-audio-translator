@@ -20,7 +20,6 @@
 
 import { program } from 'commander';
 import QRCode from 'qrcode';
-// @ts-expect-error - no types available for qrcode-terminal
 import qrcodeTerminal from 'qrcode-terminal';
 import { mkdir } from 'fs/promises';
 import { join } from 'path';

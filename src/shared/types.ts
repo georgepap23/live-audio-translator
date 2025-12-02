@@ -78,9 +78,38 @@ export type ServerToPanelMessage =
   | { type: 'streaming_stopped' }
   | { type: 'error'; message: string };
 
+// Utterance type for history
+export interface Utterance {
+  id: string;
+  speakerId?: string | null;
+  speakerLabel?: string;
+  speakerColor?: string;
+  startMs: number;
+  endMs: number;
+  sourceLanguage: string;
+  textOriginal: string;
+  textTranslated?: string | null;
+  createdAt: Date;
+}
+
+// Dialogue turn - for in-memory conversation buffer
+export interface DialogueTurn {
+  id: string;
+  speakerId: string;
+  speakerLabel: string;
+  speakerColor: string;
+  messages: Array<{
+    id: string;
+    originalText: string;
+    translatedText: string;
+    timestamp: number;
+  }>;
+}
+
 // Server → Audience messages
 export type ServerToAudienceMessage =
-  | { type: 'state'; session: Session; recentTokens: SttToken[] }
+  | { type: 'state'; session: Session; recentTokens: SttToken[]; dialogueBuffer?: DialogueTurn[] }
+  | { type: 'history'; utterances: Utterance[]; complete: boolean }
   | { type: 'tokens'; tokens: SttToken[] }
   | { type: 'utterance_finalized'; utteranceId: string; text: string; translatedText?: string; speaker?: string }
   | { type: 'session_ended' }
@@ -89,7 +118,8 @@ export type ServerToAudienceMessage =
 // Audience → Server messages
 export type AudienceToServerMessage =
   | { type: 'subscribe'; sessionId: string }
-  | { type: 'unsubscribe' };
+  | { type: 'unsubscribe' }
+  | { type: 'metrics'; stage: string; latencyMs: number };
 
 // ============================================================================
 // API Types

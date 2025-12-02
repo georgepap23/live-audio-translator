@@ -120,13 +120,25 @@ export class AudioStreamer {
    * Stop streaming and release resources
    */
   stop(): void {
+    // FIRST: Tell server to stop (before clearing local state)
+    // This must happen before setting streamingConfirmed = false
+    const wasStreaming = this.streamingConfirmed;
+    if (wasStreaming && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try {
+        console.log('[AudioStreamer] Sending stop_streaming message');
+        this.sendMessage({ type: 'stop_streaming', sessionId: this.sessionId });
+      } catch (error) {
+        console.warn('[AudioStreamer] Failed to send stop_streaming message:', error);
+      }
+    }
+
     // Stop level checking
     if (this.levelCheckInterval) {
       clearInterval(this.levelCheckInterval);
       this.levelCheckInterval = null;
     }
 
-    // Disconnect script processor
+    // Disconnect script processor (stops sending audio)
     if (this.scriptProcessor) {
       this.scriptProcessor.disconnect();
       this.scriptProcessor = null;
@@ -148,16 +160,6 @@ export class AudioStreamer {
       this.audioContext = null;
     }
     this.analyser = null;
-
-    // Tell server to stop (only if streaming was confirmed by server)
-    if (this.streamingConfirmed && this.ws && this.ws.readyState === WebSocket.OPEN) {
-      try {
-        console.log('[AudioStreamer] Sending stop_streaming message');
-        this.sendMessage({ type: 'stop_streaming', sessionId: this.sessionId });
-      } catch (error) {
-        console.warn('[AudioStreamer] Failed to send stop_streaming message:', error);
-      }
-    }
 
     this.setState('connected');
     this.onAudioLevel?.(0);

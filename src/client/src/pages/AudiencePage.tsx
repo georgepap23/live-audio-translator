@@ -4,21 +4,21 @@ import { SettingsPanel } from '../components/SettingsPanel';
 import './AudiencePage.css';
 
 // Backend URL configuration
-// In development: use direct connection (or VITE_BACKEND_URL if set)
-// In production: use same origin (frontend served by backend)
 const getBackendUrl = () => {
   if (import.meta.env.VITE_BACKEND_URL) {
     return import.meta.env.VITE_BACKEND_URL;
   }
-  // In production, frontend is served by backend, so use same origin
   if (import.meta.env.PROD) {
     return window.location.origin;
   }
-  // In development, connect directly to backend (avoids WebSocket proxy issues)
   return 'http://localhost:3000';
 };
 
 const BACKEND_URL = getBackendUrl();
+
+// ============================================================================
+// Types
+// ============================================================================
 
 interface Token {
   text: string;
@@ -37,17 +37,34 @@ interface SessionInfo {
   targetLanguage?: string;
 }
 
-interface SpeakerCard {
+interface Utterance {
+  id: string;
+  speakerId?: string | null;
+  speakerLabel?: string;
+  speakerColor?: string;
+  startMs: number;
+  endMs: number;
+  sourceLanguage: string;
+  textOriginal: string;
+  textTranslated?: string | null;
+  createdAt: Date;
+}
+
+interface Message {
+  id: string;
+  originalText: string;
+  translatedText: string;
+  timestamp: number;
+  isNew: boolean;
+}
+
+// Each "turn" in the conversation (when speaker changes, new turn is created)
+interface ConversationTurn {
+  id: string;
   speakerId: string;
   speakerLabel: string;
   speakerColor: string;
-  messages: Array<{
-    id: string;
-    originalText: string;
-    translatedText: string;
-    timestamp: number;
-    isNew: boolean;
-  }>;
+  messages: Message[];
 }
 
 type DisplayMode = 'original' | 'translation' | 'both';
@@ -64,31 +81,41 @@ const SPEAKER_COLORS = [
   '#f97316', // Orange
 ];
 
+// ============================================================================
+// Component
+// ============================================================================
+
 export function AudiencePage() {
   const { sessionId } = useParams<{ sessionId: string }>();
   const navigate = useNavigate();
 
+  // State
   const [session, setSession] = useState<SessionInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [connectionStatus, setConnectionStatus] = useState<'connecting' | 'connected' | 'disconnected'>('connecting');
-  // Using speakerCards for display instead of flat captions list
+  // Array of conversation turns - each turn is a new card (when speaker changes)
+  const [conversationTurns, setConversationTurns] = useState<ConversationTurn[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
   const [pendingText, setPendingText] = useState<{ original: string; translated: string; speaker?: string }>({
     original: '',
     translated: '',
   });
-  const [speakerCards, setSpeakerCards] = useState<Map<string, SpeakerCard>>(new Map());
 
   // Settings
   const [displayMode, setDisplayMode] = useState<DisplayMode>('both');
-  // Always show only final captions (no pending/partial text)
   const showOnlyFinal = true;
   const [fontSize, setFontSize] = useState<'small' | 'medium' | 'large'>('medium');
 
+  // Refs
   const wsRef = useRef<WebSocket | null>(null);
   const captionsEndRef = useRef<HTMLDivElement>(null);
   const speakerColorsRef = useRef<Map<string, string>>(new Map());
+  const processedMessageIds = useRef<Set<string>>(new Set()); // Track processed messages to avoid duplicates
 
-  // Get color for speaker
+  // ============================================================================
+  // Helper Functions
+  // ============================================================================
+
   const getSpeakerColor = useCallback((speaker: string) => {
     if (!speakerColorsRef.current.has(speaker)) {
       const colorIndex = speakerColorsRef.current.size % SPEAKER_COLORS.length;
@@ -97,26 +124,375 @@ export function AudiencePage() {
     return speakerColorsRef.current.get(speaker) || SPEAKER_COLORS[0];
   }, []);
 
-  // Get speaker label
   const getSpeakerLabel = useCallback((speaker?: string) => {
     if (!speaker) return null;
-    // Soniox speaker labels are "1", "2", "3", etc. (1-indexed)
     const speakerNum = parseInt(speaker) || 1;
     return `Speaker ${speakerNum}`;
   }, []);
 
+  // ============================================================================
+  // OPTIMIZED Token Processing (Dialogue-style turns)
+  // ============================================================================
+
+  const processTokens = useCallback((tokens: Token[]) => {
+    if (!tokens || tokens.length === 0) return;
+
+    // METRICS: Start timing frontend processing
+    const frontendStartTime = performance.now();
+
+    // SINGLE-PASS: Group tokens by speaker and translation status
+    const speakerGroups = new Map<string, { original: string[]; translated: string[] }>();
+    let hasFinalTokens = false;
+    let pendingOriginal: string[] = [];
+    let pendingTranslated: string[] = [];
+    let pendingSpeaker: string | undefined;
+
+    for (const token of tokens) {
+      const speakerKey = token.speaker || 'unknown';
+      
+      if (token.isFinal) {
+        hasFinalTokens = true;
+        
+        // Skip <end> tokens
+        if (token.text === '<end>') continue;
+        
+        // Get or create speaker group
+        if (!speakerGroups.has(speakerKey)) {
+          speakerGroups.set(speakerKey, { original: [], translated: [] });
+        }
+        const group = speakerGroups.get(speakerKey)!;
+        
+        // Add to appropriate array
+        if (token.translationStatus === 'TRANSLATION') {
+          group.translated.push(token.text);
+        } else {
+          group.original.push(token.text);
+        }
+      } else {
+        // Pending token - track for display
+        pendingSpeaker = speakerKey !== 'unknown' ? speakerKey : pendingSpeaker;
+        if (token.translationStatus === 'TRANSLATION') {
+          pendingTranslated.push(token.text);
+        } else {
+          pendingOriginal.push(token.text);
+        }
+      }
+    }
+
+    // Process final tokens - update conversation turns (dialogue style)
+    if (hasFinalTokens && speakerGroups.size > 0) {
+      setConversationTurns(prev => {
+        const updated = [...prev];
+        
+        for (const [speakerKey, group] of speakerGroups) {
+          if (speakerKey === 'unknown') continue;
+          
+          const originalText = group.original.join('').trim();
+          const translatedText = group.translated.join('').trim();
+          
+          if (!originalText && !translatedText) continue;
+          
+          // Get the last turn
+          const lastTurn = updated[updated.length - 1];
+          const messageId = `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+          
+          // Case 1: Only translation - update last message of the last turn if it's the same speaker
+          if (!originalText && translatedText && lastTurn && lastTurn.speakerId === speakerKey) {
+            const lastMessage = lastTurn.messages[lastTurn.messages.length - 1];
+            if (lastMessage && !lastMessage.translatedText) {
+              lastMessage.translatedText = translatedText;
+              lastMessage.isNew = true;
+              scheduleRemoveNewFlag(lastTurn.id, lastMessage.id);
+              continue;
+            }
+          }
+          
+          // Case 2: Same speaker as last turn - append message to that turn
+          if (lastTurn && lastTurn.speakerId === speakerKey && originalText) {
+            const lastMessage = lastTurn.messages[lastTurn.messages.length - 1];
+            
+            // Skip duplicate
+            if (lastMessage && lastMessage.originalText === originalText) {
+              if (translatedText && !lastMessage.translatedText) {
+                lastMessage.translatedText = translatedText;
+                lastMessage.isNew = true;
+              }
+              continue;
+            }
+            
+            // Append to existing turn
+            lastTurn.messages.push({
+              id: messageId,
+              originalText,
+              translatedText,
+              timestamp: Date.now(),
+              isNew: true,
+            });
+            scheduleRemoveNewFlag(lastTurn.id, messageId);
+          }
+          // Case 3: Different speaker (or no turns) - create NEW turn
+          else if (originalText) {
+            const turnId = `turn-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+            updated.push({
+              id: turnId,
+              speakerId: speakerKey,
+              speakerLabel: getSpeakerLabel(speakerKey) || 'Unknown',
+              speakerColor: getSpeakerColor(speakerKey),
+              messages: [{
+                id: messageId,
+                originalText,
+                translatedText,
+                timestamp: Date.now(),
+                isNew: true,
+              }],
+            });
+            scheduleRemoveNewFlag(turnId, messageId);
+          }
+        }
+        
+        return updated;
+      });
+    }
+
+    // Update pending text
+    if (pendingOriginal.length > 0 || pendingTranslated.length > 0) {
+      setPendingText({
+        original: pendingOriginal.join('').trim(),
+        translated: pendingTranslated.join('').trim(),
+        speaker: pendingSpeaker,
+      });
+    } else if (hasFinalTokens) {
+      setPendingText({ original: '', translated: '', speaker: undefined });
+    }
+
+    // METRICS: Record frontend processing time (async, non-blocking)
+    const frontendEndTime = performance.now();
+    const frontendLatency = frontendEndTime - frontendStartTime;
+    
+    // Send to backend via WebSocket (deferred to not block rendering)
+    setTimeout(() => {
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({
+          type: 'metrics',
+          stage: 'frontend_processing',
+          latencyMs: frontendLatency,
+        }));
+      }
+    }, 0);
+    
+    // Log only if processing took notable time (>1ms)
+    if (frontendLatency > 1) {
+      console.log(`[Metrics] Frontend processing: ${frontendLatency.toFixed(2)}ms (${tokens.length} tokens)`);
+    }
+  }, [getSpeakerLabel, getSpeakerColor]);
+
+  // Helper to schedule removing the "new" flag after 2 seconds
+  const scheduleRemoveNewFlag = (turnId: string, messageId: string) => {
+    setTimeout(() => {
+      setConversationTurns(prev => {
+        return prev.map(turn => {
+          if (turn.id === turnId) {
+            return {
+              ...turn,
+              messages: turn.messages.map(msg => 
+                msg.id === messageId ? { ...msg, isNew: false } : msg
+              ),
+            };
+          }
+          return turn;
+        });
+      });
+    }, 2000);
+  };
+
+  // ============================================================================
+  // History Processing (from database) - Dialogue style
+  // ============================================================================
+
+  const processHistory = useCallback((utterances: Utterance[]) => {
+    if (!utterances || utterances.length === 0) {
+      setHistoryLoading(false);
+      return;
+    }
+
+    console.log(`[AudiencePage] Processing ${utterances.length} utterances from history`);
+
+    // Sort utterances by timestamp first
+    const sortedUtterances = [...utterances].sort(
+      (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
+    );
+
+    setConversationTurns(prev => {
+      // Build turns from history, maintaining dialogue order
+      const historyTurns: ConversationTurn[] = [];
+      
+      for (const utterance of sortedUtterances) {
+        // Skip if already processed (avoid duplicates)
+        if (processedMessageIds.current.has(utterance.id)) continue;
+        processedMessageIds.current.add(utterance.id);
+        
+        const speakerKey = utterance.speakerId || 'unknown';
+        if (speakerKey === 'unknown' || !utterance.textOriginal) continue;
+        
+        const lastTurn = historyTurns[historyTurns.length - 1];
+        const timestamp = new Date(utterance.createdAt).getTime();
+        
+        // Check if should append to last turn (same speaker)
+        if (lastTurn && lastTurn.speakerId === speakerKey) {
+          // Check for duplicate
+          const isDuplicate = lastTurn.messages.some(m => 
+            m.originalText === utterance.textOriginal &&
+            Math.abs(m.timestamp - timestamp) < 5000
+          );
+          
+          if (!isDuplicate) {
+            lastTurn.messages.push({
+              id: utterance.id,
+              originalText: utterance.textOriginal,
+              translatedText: utterance.textTranslated || '',
+              timestamp,
+              isNew: false,
+            });
+          }
+        } else {
+          // Create new turn (different speaker)
+          historyTurns.push({
+            id: `history-turn-${utterance.id}`,
+            speakerId: speakerKey,
+            speakerLabel: utterance.speakerLabel || getSpeakerLabel(speakerKey) || 'Unknown',
+            speakerColor: utterance.speakerColor || getSpeakerColor(speakerKey),
+            messages: [{
+              id: utterance.id,
+              originalText: utterance.textOriginal,
+              translatedText: utterance.textTranslated || '',
+              timestamp,
+              isNew: false,
+            }],
+          });
+        }
+      }
+      
+      // Merge with existing turns (history comes before live turns)
+      // But we need to handle case where history overlaps with recent tokens
+      if (prev.length === 0) {
+        return historyTurns;
+      }
+      
+      // If we have existing turns, merge carefully
+      // History is older, so it goes first - but check for duplicates with existing
+      const existingTimestamps = new Set<number>();
+      prev.forEach(turn => turn.messages.forEach(m => existingTimestamps.add(m.timestamp)));
+      
+      // Filter history turns that don't overlap with existing
+      const nonOverlapping = historyTurns.filter(turn => 
+        !turn.messages.every(m => existingTimestamps.has(m.timestamp))
+      );
+      
+      return [...nonOverlapping, ...prev];
+    });
+
+    setHistoryLoading(false);
+  }, [getSpeakerLabel, getSpeakerColor]);
+
+  // ============================================================================
+  // Server Message Handler
+  // ============================================================================
+
+  const handleServerMessage = useCallback((message: { type: string; [key: string]: unknown }) => {
+    switch (message.type) {
+      case 'state': {
+        interface DialogueBufferTurn {
+          id: string;
+          speakerId: string;
+          speakerLabel: string;
+          speakerColor: string;
+          messages: Array<{
+            id: string;
+            originalText: string;
+            translatedText: string;
+            timestamp: number;
+          }>;
+        }
+        
+        const stateMsg = message as { 
+          type: 'state'; 
+          session: SessionInfo; 
+          recentTokens: Token[];
+          dialogueBuffer?: DialogueBufferTurn[];
+        };
+        
+        console.log('[AudiencePage] Received initial state:', {
+          dialogueTurns: stateMsg.dialogueBuffer?.length || 0,
+          pendingTokens: stateMsg.recentTokens?.length || 0,
+        });
+        
+        setSession(stateMsg.session);
+        setHistoryLoading(false);
+        
+        // Load dialogue buffer directly (already formatted as conversation turns)
+        if (stateMsg.dialogueBuffer && stateMsg.dialogueBuffer.length > 0) {
+          // Convert server dialogue buffer to frontend ConversationTurn format
+          const turns: ConversationTurn[] = stateMsg.dialogueBuffer.map(turn => ({
+            id: turn.id,
+            speakerId: turn.speakerId,
+            speakerLabel: turn.speakerLabel,
+            speakerColor: turn.speakerColor,
+            messages: turn.messages.map(msg => ({
+              id: msg.id,
+              originalText: msg.originalText,
+              translatedText: msg.translatedText,
+              timestamp: msg.timestamp,
+              isNew: false, // Historical messages are not "new"
+            })),
+          }));
+          setConversationTurns(turns);
+        }
+        
+        // Process any pending tokens (in-progress speech)
+        if (stateMsg.recentTokens && stateMsg.recentTokens.length > 0) {
+          processTokens(stateMsg.recentTokens);
+        }
+        break;
+      }
+
+      case 'history': {
+        // Legacy history handling - can be removed later
+        const historyMsg = message as { 
+          type: 'history'; 
+          utterances: Utterance[];
+          complete: boolean;
+        };
+        console.log('[AudiencePage] Received history (legacy):', historyMsg.utterances?.length, 'utterances');
+        processHistory(historyMsg.utterances);
+        break;
+      }
+
+      case 'tokens': {
+        const tokensMsg = message as { type: 'tokens'; tokens: Token[] };
+        processTokens(tokensMsg.tokens);
+        break;
+      }
+
+      case 'session_ended': {
+        setError('Session has ended');
+        break;
+      }
+
+      case 'error': {
+        setError(message.message as string);
+        break;
+      }
+    }
+  }, [processTokens, processHistory]);
+
+  // ============================================================================
+  // Effects
+  // ============================================================================
+
   // Scroll to bottom when new captions arrive
   useEffect(() => {
     captionsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [pendingText, speakerCards]);
-
-  // Debug: Log speaker cards changes
-  useEffect(() => {
-    console.log('[AudiencePage] Speaker cards updated:', speakerCards.size);
-    speakerCards.forEach((card, id) => {
-      console.log(`[AudiencePage] Speaker ${id}: ${card.messages.length} messages`);
-    });
-  }, [speakerCards]);
+  }, [pendingText, conversationTurns]);
 
   // Fetch session info
   useEffect(() => {
@@ -130,19 +506,14 @@ export function AudiencePage() {
         if (!res.ok) throw new Error('Session not found');
         return res.json();
       })
-      .then(data => {
-        setSession(data.session);
-      })
-      .catch(err => {
-        setError(err.message);
-      });
+      .then(data => setSession(data.session))
+      .catch(err => setError(err.message));
   }, [sessionId]);
 
-  // Connect to WebSocket
+  // WebSocket connection
   useEffect(() => {
     if (!sessionId) return;
 
-    // Connect directly to backend WebSocket (not through Vite proxy)
     const wsUrl = BACKEND_URL.replace(/^http/, 'ws') + `/ws/audience/${sessionId}`;
     console.log('[AudiencePage] Connecting to WebSocket:', wsUrl);
     
@@ -159,11 +530,8 @@ export function AudiencePage() {
       ws.onclose = () => {
         console.log('[Audience] WebSocket closed');
         setConnectionStatus('disconnected');
-        // Reconnect after 3 seconds
         setTimeout(() => {
-          if (wsRef.current === ws) {
-            connect();
-          }
+          if (wsRef.current === ws) connect();
         }, 3000);
       };
 
@@ -174,7 +542,6 @@ export function AudiencePage() {
       ws.onmessage = (event) => {
         try {
           const message = JSON.parse(event.data);
-          console.log('[AudiencePage] Received message:', message.type, message);
           handleServerMessage(message);
         } catch (e) {
           console.error('[Audience] Failed to parse message:', e);
@@ -190,231 +557,11 @@ export function AudiencePage() {
         wsRef.current = null;
       }
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId]); // Only depend on sessionId, handleServerMessage is stable
+  }, [sessionId, handleServerMessage]);
 
-  // Process tokens function - must be defined before handleServerMessage
-  const processTokens = useCallback((tokens: Token[]) => {
-    if (!tokens || tokens.length === 0) {
-      console.log('[AudiencePage] No tokens to process');
-      return;
-    }
-    
-    console.log('[AudiencePage] Processing tokens:', tokens.length, tokens);
-    console.log('[AudiencePage] Token details:', tokens.map(t => ({
-      text: t.text,
-      isFinal: t.isFinal,
-      speaker: t.speaker,
-      translationStatus: t.translationStatus
-    })));
-    
-    // Separate final and pending tokens
-    const finalTokens: Token[] = [];
-    const pendingTokens: Token[] = [];
-    
-    for (const token of tokens) {
-      if (token.isFinal) {
-        finalTokens.push(token);
-      } else {
-        pendingTokens.push(token);
-      }
-    }
-    
-    console.log('[AudiencePage] Final tokens:', finalTokens.length, 'Pending tokens:', pendingTokens.length);
-    
-    // Process final tokens - create messages
-    // For now, only process final tokens to create messages
-    // Pending tokens are handled separately below
-    const tokensToProcess = finalTokens;
-    
-    if (tokensToProcess.length > 0) {
-      // Group tokens by speaker
-      const tokensBySpeaker = new Map<string, { original: Token[]; translated: Token[] }>();
-      
-      for (const token of tokensToProcess) {
-        const speakerKey = token.speaker || 'unknown';
-        if (!tokensBySpeaker.has(speakerKey)) {
-          tokensBySpeaker.set(speakerKey, { original: [], translated: [] });
-        }
-        
-        const group = tokensBySpeaker.get(speakerKey)!;
-        if (token.translationStatus === 'TRANSLATION') {
-          group.translated.push(token);
-        } else {
-          group.original.push(token);
-        }
-      }
-      
-      // Create messages for each speaker
-      for (const [speakerKey, groups] of tokensBySpeaker.entries()) {
-        // Join tokens WITHOUT spaces - tokens already include proper spacing
-        const originalText = groups.original.map(t => t.text).join('').trim();
-        const translatedText = groups.translated.map(t => t.text).join('').trim();
-        
-        // Skip <end> tokens
-        if (originalText === '<end>' || translatedText === '<end>') continue;
-        
-        console.log(`[AudiencePage] Speaker ${speakerKey}: original="${originalText}", translated="${translatedText}"`);
-        
-        if (originalText || translatedText) {
-          // Update speaker cards only (removed duplicate setCaptions)
-          if (speakerKey !== 'unknown') {
-            setSpeakerCards(prev => {
-              const updated = new Map(prev);
-              const speakerId = speakerKey;
-              const speakerLabel = getSpeakerLabel(speakerId) || 'Unknown';
-              const speakerColor = getSpeakerColor(speakerId);
-              
-              if (!updated.has(speakerId)) {
-                updated.set(speakerId, {
-                  speakerId,
-                  speakerLabel,
-                  speakerColor,
-                  messages: [],
-                });
-              }
-              
-              const card = updated.get(speakerId)!;
-              const messageId = Date.now().toString() + Math.random().toString(36).substr(2, 9);
-              const lastMessage = card.messages[card.messages.length - 1];
-              
-              // Case 1: Only translation tokens - update the last message
-              if (!originalText && translatedText && lastMessage && !lastMessage.translatedText) {
-                lastMessage.translatedText = translatedText;
-                lastMessage.isNew = true;
-                
-                setTimeout(() => {
-                  setSpeakerCards(prevState => {
-                    const updatedState = new Map(prevState);
-                    if (updatedState.has(speakerId)) {
-                      const updatedCard = updatedState.get(speakerId)!;
-                      const msg = updatedCard.messages.find(m => m.id === lastMessage.id);
-                      if (msg) msg.isNew = false;
-                    }
-                    return updatedState;
-                  });
-                }, 2000);
-              }
-              // Case 2: Original text exists - check for duplicates before adding
-              else if (originalText) {
-                // Skip if the last message has the same original text (duplicate)
-                if (lastMessage && lastMessage.originalText === originalText) {
-                  // Just update translation if we have new one
-                  if (translatedText && !lastMessage.translatedText) {
-                    lastMessage.translatedText = translatedText;
-                    lastMessage.isNew = true;
-                  }
-                } else {
-                  // New unique message
-                  card.messages.push({
-                    id: messageId,
-                    originalText: originalText,
-                    translatedText: translatedText,
-                    timestamp: Date.now(),
-                    isNew: true,
-                  });
-                  
-                  setTimeout(() => {
-                    setSpeakerCards(prevState => {
-                      const updatedState = new Map(prevState);
-                      if (updatedState.has(speakerId)) {
-                        const updatedCard = updatedState.get(speakerId)!;
-                        updatedCard.messages = updatedCard.messages.map(msg => 
-                          msg.id === messageId ? { ...msg, isNew: false } : msg
-                        );
-                      }
-                      return updatedState;
-                    });
-                  }, 2000);
-                }
-              }
-              
-              return updated;
-            });
-          }
-        }
-      }
-    }
-    
-    // Process pending tokens - update pending text
-    if (pendingTokens.length > 0) {
-      const pendingBySpeaker = new Map<string, { original: Token[]; translated: Token[] }>();
-      
-      for (const token of pendingTokens) {
-        const speakerKey = token.speaker || 'unknown';
-        if (!pendingBySpeaker.has(speakerKey)) {
-          pendingBySpeaker.set(speakerKey, { original: [], translated: [] });
-        }
-        
-        const group = pendingBySpeaker.get(speakerKey)!;
-        if (token.translationStatus === 'TRANSLATION') {
-          group.translated.push(token);
-        } else {
-          group.original.push(token);
-        }
-      }
-      
-      // Get the most recent speaker's pending text
-      if (pendingBySpeaker.size > 0) {
-        const lastSpeaker = Array.from(pendingBySpeaker.keys()).pop()!;
-        const groups = pendingBySpeaker.get(lastSpeaker)!;
-        // Join WITHOUT spaces - tokens already include proper spacing
-        const originalText = groups.original.map(t => t.text).join('').trim();
-        const translatedText = groups.translated.map(t => t.text).join('').trim();
-        
-        setPendingText({
-          original: originalText,
-          translated: translatedText,
-          speaker: lastSpeaker !== 'unknown' ? lastSpeaker : undefined,
-        });
-      }
-    } else if (finalTokens.length > 0) {
-      // Clear pending text if we only have final tokens
-      setPendingText({ original: '', translated: '', speaker: undefined });
-    }
-  }, [getSpeakerLabel, getSpeakerColor, showOnlyFinal]);
-
-  // Handle server messages
-  const handleServerMessage = useCallback((message: { type: string; [key: string]: unknown }) => {
-    switch (message.type) {
-      case 'state': {
-        // Initial state with session info and recent tokens
-        const stateMsg = message as { 
-          type: 'state'; 
-          session: SessionInfo; 
-          recentTokens: Token[];
-        };
-        console.log('[AudiencePage] Received initial state:', stateMsg);
-        setSession(stateMsg.session);
-        
-        // Process recent tokens - this will create speaker cards and messages
-        if (stateMsg.recentTokens && stateMsg.recentTokens.length > 0) {
-          console.log('[AudiencePage] Processing', stateMsg.recentTokens.length, 'recent tokens');
-          processTokens(stateMsg.recentTokens);
-        } else {
-          console.log('[AudiencePage] No recent tokens in initial state');
-        }
-        break;
-      }
-
-      case 'tokens': {
-        // Incremental token updates
-        const tokensMsg = message as { type: 'tokens'; tokens: Token[] };
-        processTokens(tokensMsg.tokens);
-        break;
-      }
-
-      case 'session_ended': {
-        setError('Session has ended');
-        break;
-      }
-
-      case 'error': {
-        setError(message.message as string);
-        break;
-      }
-    }
-  }, [processTokens]);
+  // ============================================================================
+  // Render
+  // ============================================================================
 
   if (error && !session) {
     return (
@@ -452,26 +599,34 @@ export function AudiencePage() {
 
       {/* Captions Area */}
       <main className="captions-container">
+        {/* History Loading Indicator */}
+        {historyLoading && (
+          <div className="history-loading">
+            <span className="loading-spinner"></span>
+            <span>Loading conversation history...</span>
+          </div>
+        )}
+
         <div className="captions-scroll">
-          {/* Render speaker cards */}
-          {Array.from(speakerCards.values()).map((card) => (
-            <div key={card.speakerId} className="speaker-card">
+          {/* Render conversation turns (dialogue style) */}
+          {conversationTurns.map((turn) => (
+            <div key={turn.id} className="speaker-card">
               {/* Speaker Header */}
               <div 
                 className="speaker-header"
-                style={{ borderLeftColor: card.speakerColor }}
+                style={{ borderLeftColor: turn.speakerColor }}
               >
                 <span 
                   className="speaker-name"
-                  style={{ color: card.speakerColor }}
+                  style={{ color: turn.speakerColor }}
                 >
-                  {card.speakerLabel}
+                  {turn.speakerLabel}
                 </span>
               </div>
               
-              {/* Messages for this speaker */}
+              {/* Messages for this turn */}
               <div className="speaker-messages">
-                {card.messages.map((message) => (
+                {turn.messages.map((message) => (
                   <div 
                     key={message.id} 
                     className={`message-block ${message.isNew ? 'new-entry' : ''}`}
@@ -561,7 +716,7 @@ export function AudiencePage() {
         </div>
 
         {/* Empty state */}
-        {speakerCards.size === 0 && !pendingText.original && !pendingText.translated && (
+        {conversationTurns.length === 0 && !pendingText.original && !pendingText.translated && !historyLoading && (
           <div className="empty-state">
             <p>Waiting for captions...</p>
             <p className="empty-hint">
@@ -580,4 +735,3 @@ export function AudiencePage() {
     </div>
   );
 }
-
