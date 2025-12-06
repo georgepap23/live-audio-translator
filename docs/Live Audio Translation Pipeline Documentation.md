@@ -46,39 +46,53 @@ WebSocket (persistent bidirectional)
 
 **Description:** Captures microphone audio, converts it to PCM format, and streams binary audio data over WebSocket.
 
+**OPTIMIZED (Phase 1):** Reduced buffer size from 4096 to 1024 samples for lower latency (~64ms vs ~256ms).
+
 ### Data Flow
 
 - **Receives from:** Browser `MediaStream` (microphone)
-- **Sends to:** Backend WebSocket (binary PCM frames)
+- **Sends to:** Backend WebSocket (binary PCM frames or base64)
 
 ### Processing Steps
 
 1. Creates `AudioContext` (16kHz sample rate)
-2. Creates `ScriptProcessorNode` (buffer size: 4096 samples)
+2. **OPTIMIZED:** Creates `ScriptProcessorNode` (configurable buffer size, default: **1024 samples**)
 3. Captures Float32 audio samples from microphone
 4. Converts Float32 → Int16 PCM (`pcm_s16le` format)
    - Clamps values to [-1, 1]
    - Converts: `sample < 0 ? sample * 0x8000 : sample * 0x7FFF`
-5. Buffers chunks until `streaming_started` confirmation
-6. Sends binary PCM frames over WebSocket
+5. **NEW:** Accumulates samples in buffer (simul-translator pattern)
+6. Sends chunks when threshold reached (default: immediately at 1024 samples)
+7. **OPTIMIZED:** Pre-establishes WebSocket connection (eliminates connection delay)
 
-### Time Estimates
+### Configuration Options
+
+- `bufferSize`: 1024 (default, ~64ms) | 2048 (~128ms) | 4096 (~256ms, legacy)
+- `useBase64`: false (binary, default) | true (base64 JSON, +33% size)
+- `preConnect`: true (default, lower latency) | false (connect on start)
+- `targetChunkSize`: undefined (send immediately) | number (accumulate before sending)
+
+### Time Estimates (UPDATED)
 
 - AudioContext creation: **~10-50ms**
-- PCM conversion per chunk (4096 samples): **~0.1-1ms** (CPU-bound)
-- Chunk generation frequency: **~256ms per chunk** (4096 samples ÷ 16000 Hz)
-- Buffer delay (if streaming not confirmed): **Variable** (up to 5 seconds timeout)
+- PCM conversion per chunk (1024 samples): **~0.1-1ms** (CPU-bound)
+- **OPTIMIZED:** Chunk generation frequency: **~64ms per chunk** (1024 samples ÷ 16000 Hz) - **192ms improvement**
+- **OPTIMIZED:** WebSocket pre-connection: **~0ms** (already connected) - **50-200ms improvement**
+- Buffer delay (if streaming not confirmed): **Minimal** (pre-connection eliminates this)
+
+**Total latency reduction: ~240-390ms** (compared to previous implementation)
 
 ### Connection Type
 
-WebSocket (binary frames)
+WebSocket (binary frames or base64 JSON)
 
-### Optimization Potential
+### Optimizations Applied
 
-- ✅ **Can optimize:** Use `AudioWorkletNode` instead of deprecated `ScriptProcessorNode` (better performance)
-- ✅ **Can optimize:** Reduce buffer size for lower latency (trade-off: more network overhead)
-- ❌ **Fixed:** Sample rate conversion is CPU-bound but minimal
-- ✅ **Can optimize:** Pre-confirm streaming to eliminate buffer delay
+- ✅ **DONE:** Reduced buffer size from 4096 to 1024 samples (~192ms reduction)
+- ✅ **DONE:** Pre-establish WebSocket connection (~50-200ms reduction)
+- ✅ **DONE:** Buffer accumulation pattern for flexible chunking
+- ✅ **DONE:** Configurable options for fine-tuning
+- ⚙️ **Future:** Use `AudioWorkletNode` instead of `ScriptProcessorNode` (better performance, complex migration)
 
 ---
 
@@ -426,8 +440,9 @@ WebSocket (browser WebSocket API)
 
 ## End-to-End Latency Summary
 
-### Total Pipeline Latency (Audio → Display)
+### Total Pipeline Latency (Audio → Display) - UPDATED AFTER PHASE 1 OPTIMIZATION
 
+#### Before Optimization:
 1. **Audio Capture → Backend:** ~256ms (chunk generation) + ~50-200ms (network) = **~300-450ms**
 2. **Backend → Soniox:** ~0.1-1ms (forwarding) = **~0.1-1ms**
 3. **Soniox Processing:** ~300-1500ms (ASR + translation) = **~300-1500ms**
@@ -437,15 +452,36 @@ WebSocket (browser WebSocket API)
 7. **Audience Processing:** ~1-10ms (token processing + state update) = **~1-10ms**
 8. **DOM Update:** ~5-20ms (React render + paint) = **~5-20ms**
 
-**Total Estimated Latency: ~618-2041ms (0.6-2 seconds)**
+**Total Before: ~618-2041ms (0.6-2 seconds)**
 
-### Optimization Potential
+#### After Phase 1 Optimization:
+1. **Audio Capture → Backend:** **~64ms** (chunk generation, **-192ms**) + **~0ms** (pre-connected, **-50-200ms**) = **~64ms** ⚡
+2. **Backend → Soniox:** ~0.1-1ms (forwarding) = **~0.1-1ms**
+3. **Soniox Processing:** ~300-1500ms (ASR + translation) = **~300-1500ms**
+4. **Soniox → Backend:** ~1-5ms (network) = **~1-5ms**
+5. **Backend Processing:** ~10-50ms (token storage + broadcast) = **~10-50ms**
+6. **Backend → Audience:** ~1-5ms (WebSocket send) = **~1-5ms**
+7. **Audience Processing:** ~1-10ms (token processing + state update) = **~1-10ms**
+8. **DOM Update:** ~5-20ms (React render + paint) = **~5-20ms**
 
-- ✅ **Can reduce:** Pre-establish WebSocket connections
-- ✅ **Can reduce:** Batch token updates (trade-off: slightly higher latency for better throughput)
+**Total After Phase 1: ~382-1651ms (0.4-1.7 seconds)** ⚡
+
+**Improvement: 236-390ms reduction (20-38% faster)** 🎉
+
+### Optimization Status
+
+#### Phase 1 (COMPLETED) ✅
+- ✅ **DONE:** Reduced buffer size (1024 samples, ~192ms improvement)
+- ✅ **DONE:** Pre-establish WebSocket connections (~50-200ms improvement)
+- ✅ **DONE:** Buffer accumulation pattern
+- ✅ **DONE:** Configurable chunking options
+
+#### Future Optimizations
+- ⚙️ **Can reduce:** Batch token updates (trade-off: slightly higher latency for better throughput)
 - ❌ **Fixed:** Soniox API latency is the largest component and not controllable
-- ✅ **Can reduce:** Use faster database operations (connection pooling, transactions)
-- ✅ **Can reduce:** Optimize React rendering (memoization, virtualization)
+- ⚙️ **Can reduce:** Use faster database operations (connection pooling, transactions)
+- ⚙️ **Can reduce:** Optimize React rendering (memoization, virtualization)
+- ⚙️ **Advanced:** AudioWorkletNode instead of ScriptProcessorNode
 
 ---
 

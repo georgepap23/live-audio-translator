@@ -64,9 +64,18 @@ export function handlePanelSocket(ws: WebSocket, request: IncomingMessage): void
             break;
 
           case 'audio_chunk':
-            // Base64 encoded audio chunk
-            const audioBuffer = Buffer.from(message.chunk, 'base64');
-            sessionManager.sendAudio(sessionId, audioBuffer);
+            // Base64 encoded audio chunk (from useBase64 option)
+            try {
+              const audioBuffer = Buffer.from(message.chunk, 'base64');
+              sessionManager.sendAudio(sessionId, audioBuffer);
+              // Log only first chunk to avoid spam
+              if (!session.dbSession.status || session.dbSession.status === 'CREATED') {
+                console.log(`[PanelSocket] Receiving base64 audio chunks (${audioBuffer.length} bytes)`);
+              }
+            } catch (error) {
+              console.error(`[PanelSocket] Failed to decode base64 audio:`, error);
+              sendError(ws, 'Invalid base64 audio data');
+            }
             break;
 
           default:
