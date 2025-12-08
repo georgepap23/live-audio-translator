@@ -106,6 +106,14 @@ export interface DialogueTurn {
   }>;
 }
 
+// TTS Audio Format - used for format negotiation
+// - pcm: Raw 16-bit PCM at 16kHz (lowest latency, no decoding)
+// - mp3: MP3 audio (requires frame-aligned chunks for iOS)
+export type TtsAudioFormat = 'pcm' | 'mp3';
+
+// Client Platform - used for automatic format selection
+export type ClientPlatform = 'ios' | 'desktop' | 'android';
+
 // Server → Audience messages
 export type ServerToAudienceMessage =
   | { type: 'state'; session: Session; recentTokens: SttToken[]; dialogueBuffer?: DialogueTurn[] }
@@ -114,7 +122,7 @@ export type ServerToAudienceMessage =
   | { type: 'utterance_finalized'; utteranceId: string; text: string; translatedText?: string; speaker?: string }
   | { type: 'session_ended' }
   | { type: 'error'; message: string }
-  | { type: 'tts_audio'; audio: string } // Base64 encoded MP3 audio chunk
+  | { type: 'tts_audio'; audio: string; format: TtsAudioFormat } // Base64 encoded audio chunk with format
   | { type: 'tts_start' } // TTS synthesis started
   | { type: 'tts_end' }; // TTS synthesis ended
 
@@ -123,7 +131,7 @@ export type AudienceToServerMessage =
   | { type: 'subscribe'; sessionId: string }
   | { type: 'unsubscribe' }
   | { type: 'metrics'; stage: string; latencyMs: number }
-  | { type: 'tts_toggle'; enabled: boolean }; // Enable/disable TTS for this client
+  | { type: 'tts_toggle'; enabled: boolean; platform?: ClientPlatform }; // Enable/disable TTS with optional platform hint
 
 // ============================================================================
 // API Types
@@ -137,6 +145,11 @@ export interface CreateSessionRequest {
   languageA?: string;
   languageB?: string;
   contextTerms?: string[];
+  ttsConfig?: {
+    speed?: number;
+    stability?: number;
+    similarityBoost?: number;
+  };
 }
 
 export interface CreateSessionResponse {
@@ -148,6 +161,8 @@ export interface CreateSessionResponse {
 
 export interface GetSessionResponse {
   session: Session;
+  audienceUrl: string;
+  panelCaptureUrl: string;
 }
 
 // ============================================================================

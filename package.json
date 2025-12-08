@@ -12,7 +12,6 @@
     "build:server": "tsc",
     "build:client": "cd src/client && npm run build",
     "start": "node dist/server/app.js",
-    "start-session": "tsx bin/start-session.ts",
     "test-soniox": "tsx bin/test-soniox.ts",
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate dev",
@@ -39,7 +38,6 @@
     "dotenv": "^16.4.5",
     "express": "^4.21.1",
     "qrcode": "^1.5.4",
-    "qrcode-terminal": "^0.12.0",
     "uuid": "^11.0.3",
     "ws": "^8.18.0"
   },
@@ -47,7 +45,6 @@
     "@types/express": "^5.0.0",
     "@types/node": "^22.9.3",
     "@types/qrcode": "^1.5.5",
-    "@types/qrcode-terminal": "^0.12.2",
     "@types/uuid": "^10.0.0",
     "@types/ws": "^8.5.13",
     "prisma": "^6.0.1",

@@ -8,6 +8,14 @@
 import { EventEmitter } from 'events';
 
 /**
+ * TTS output format options
+ * - pcm_16000: 16kHz PCM (16-bit, mono) - lowest latency, no decoding needed
+ * - mp3_44100_128: 44.1kHz MP3 @ 128kbps - high quality, needs decoding
+ * - mp3_22050_32: 22.05kHz MP3 @ 32kbps - smaller size, needs decoding
+ */
+export type TtsOutputFormat = 'pcm_16000' | 'mp3_44100_128' | 'mp3_22050_32';
+
+/**
  * TTS configuration
  */
 export interface TtsConfig {
@@ -17,6 +25,18 @@ export interface TtsConfig {
   language?: string;
   stability?: number;
   similarityBoost?: number;
+  /**
+   * Output audio format
+   * - pcm_16000: For desktop/Android (zero decoding latency)
+   * - mp3_44100_128: For iOS (requires frame-aligned chunks)
+   * Default: mp3_44100_128 for compatibility
+   */
+  outputFormat?: TtsOutputFormat;
+  /**
+   * Speech speed multiplier (1.0 = normal, 1.25 = 25% faster)
+   * Default: 1.0
+   */
+  speed?: number;
 }
 
 /**

@@ -25,9 +25,14 @@
 // ============================================================================
 
 export type AudioPlayerPlatform = 'desktop' | 'ios';
+export type TtsAudioFormat = 'pcm' | 'mp3';
 
 export interface TtsAudioPlayerConfig {
   platform: AudioPlayerPlatform;
+  /** Audio format - 'pcm' for raw PCM, 'mp3' for MP3 (default) */
+  format?: TtsAudioFormat;
+  /** PCM sample rate in Hz (default: 16000 for ElevenLabs pcm_16000) */
+  sampleRate?: number;
   onError?: (error: Error) => void;
   onPlaybackStart?: () => void;
   onPlaybackEnd?: () => void;
@@ -478,22 +483,310 @@ class DesktopAudioPlayer implements ITtsAudioPlayer {
 }
 
 // ============================================================================
+// PCM Audio Player (Web Audio API - ScriptProcessorNode)
+// ============================================================================
+
+/**
+ * PCM Audio Player using Web Audio API
+ * 
+ * Provides zero-decoding-latency playback of raw PCM audio.
+ * Similar to simul-translator's demo/js/pcm-player.js implementation.
+ * 
+ * Benefits:
+ * - No decoding step (PCM is raw audio data)
+ * - Direct playback via ScriptProcessorNode
+ * - ~50-100ms lower latency than MP3 decoding
+ * 
+ * Expects: 16-bit signed little-endian PCM (pcm_s16le)
+ */
+class PcmAudioPlayer implements ITtsAudioPlayer {
+  private audioContext: AudioContext | null = null;
+  private scriptProcessor: ScriptProcessorNode | null = null;
+  private bufferQueue: Float32Array = new Float32Array(0);
+  private hasStartedPlaying = false;
+  private isFirstUtterance = true; // Only pre-buffer for first utterance
+  private flushTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly sampleRate: number;
+  
+  // Pre-buffer threshold for FIRST utterance only
+  // At 48000 Hz, 16000 samples = ~333ms of audio
+  // Subsequent utterances play immediately for continuous flow
+  private readonly INITIAL_PRE_BUFFER_SAMPLES = 16000;
+
+  constructor(private config: TtsAudioPlayerConfig) {
+    // Default to 16000 Hz (ElevenLabs pcm_16000 format)
+    this.sampleRate = config.sampleRate || 16000;
+  }
+
+  /**
+   * Initialize AudioContext and ScriptProcessorNode
+   * MUST be called during a user gesture (click, tap) for AudioContext to resume
+   */
+  async initialize(): Promise<void> {
+    if (this.audioContext) {
+      console.warn('[PcmAudioPlayer] Already initialized');
+      return;
+    }
+
+    try {
+      // Create AudioContext - let browser choose sample rate for compatibility
+      // We'll resample manually if needed
+      const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
+      this.audioContext = new AudioContextClass();
+      
+      console.log(`[PcmAudioPlayer] AudioContext created (state: ${this.audioContext.state}, sampleRate: ${this.audioContext.sampleRate})`);
+
+      // Resume AudioContext - this MUST happen during user gesture
+      // Use Promise.race to avoid hanging if resume doesn't complete
+      if (this.audioContext.state === 'suspended') {
+        console.log('[PcmAudioPlayer] AudioContext suspended, resuming during user gesture...');
+        try {
+          // Give resume 2 seconds max, then continue anyway
+          const resumePromise = this.audioContext.resume();
+          const timeoutPromise = new Promise<void>((resolve) => setTimeout(resolve, 2000));
+          await Promise.race([resumePromise, timeoutPromise]);
+          console.log(`[PcmAudioPlayer] AudioContext state after resume attempt: ${this.audioContext.state}`);
+        } catch (e) {
+          console.warn('[PcmAudioPlayer] Resume failed, will retry on audio playback:', e);
+        }
+      }
+
+      // Create ScriptProcessorNode for playback
+      // Larger buffer size (8192) reduces callback frequency and improves stability
+      // Using 1 input channel helps ensure onaudioprocess fires consistently
+      const bufferSize = 8192;
+      this.scriptProcessor = this.audioContext.createScriptProcessor(bufferSize, 1, 1);
+
+      // Audio processing callback - pulls from bufferQueue
+      // Plays continuously once started - no pausing between utterances
+      this.scriptProcessor.onaudioprocess = (event) => {
+        const output = event.outputBuffer.getChannelData(0);
+        const framesNeeded = output.length;
+
+        // First utterance: wait for initial pre-buffer before starting
+        if (this.isFirstUtterance && this.bufferQueue.length < this.INITIAL_PRE_BUFFER_SAMPLES) {
+          output.fill(0);
+          return;
+        }
+
+        // Once we start playing, never go back to buffering (continuous flow)
+        if (this.isFirstUtterance && this.bufferQueue.length >= this.INITIAL_PRE_BUFFER_SAMPLES) {
+          this.isFirstUtterance = false;
+          console.log(`[PcmAudioPlayer] Initial pre-buffer complete, starting continuous playback`);
+        }
+
+        // Play whatever we have, fill rest with silence if needed
+        if (this.bufferQueue.length === 0) {
+          // No data - output silence but DON'T stop playing
+          output.fill(0);
+          return;
+        }
+
+        if (this.bufferQueue.length < framesNeeded) {
+          // Partial buffer: copy what we have, fill rest with silence
+          output.set(this.bufferQueue, 0);
+          output.fill(0, this.bufferQueue.length);
+          this.bufferQueue = new Float32Array(0);
+        } else {
+          // Full buffer: copy data from queue to output
+          const chunk = this.bufferQueue.slice(0, framesNeeded);
+          output.set(chunk);
+          this.bufferQueue = this.bufferQueue.slice(framesNeeded);
+        }
+        
+        // Mark as playing if not already
+        if (!this.hasStartedPlaying) {
+          this.hasStartedPlaying = true;
+          console.log('[PcmAudioPlayer] Playback started');
+          this.config.onPlaybackStart?.();
+        }
+      };
+
+      // Create a silent oscillator to keep the audio graph active
+      // This ensures ScriptProcessorNode's onaudioprocess keeps firing
+      const silentOscillator = this.audioContext.createOscillator();
+      const silentGain = this.audioContext.createGain();
+      silentGain.gain.value = 0; // Silent
+      silentOscillator.connect(silentGain);
+      silentGain.connect(this.scriptProcessor);
+      silentOscillator.start();
+
+      // Connect script processor to destination
+      this.scriptProcessor.connect(this.audioContext.destination);
+
+      // Periodic interval to check AudioContext state and try to resume if needed
+      this.flushTimer = setInterval(() => {
+        if (this.audioContext && this.audioContext.state === 'suspended') {
+          console.log('[PcmAudioPlayer] AudioContext suspended, attempting resume...');
+          this.audioContext.resume().catch(() => {});
+        }
+      }, 500);
+
+      console.log(`[PcmAudioPlayer] Initialized successfully (context sampleRate: ${this.audioContext.sampleRate} Hz, state: ${this.audioContext.state})`);
+    } catch (error) {
+      console.error('[PcmAudioPlayer] Failed to initialize:', error);
+      this.config.onError?.(error as Error);
+      throw error;
+    }
+  }
+
+  /**
+   * Add PCM audio chunk for playback
+   * Expects 16-bit signed little-endian PCM (pcm_s16le)
+   */
+  async addChunk(chunk: Uint8Array): Promise<void> {
+    if (!this.audioContext || !this.scriptProcessor) {
+      console.error('[PcmAudioPlayer] Not initialized');
+      return;
+    }
+
+    console.log(`[PcmAudioPlayer] Received chunk: ${chunk.length} bytes`);
+
+    try {
+      // Convert Uint8Array to Int16Array (16-bit PCM)
+      const int16Array = new Int16Array(
+        chunk.buffer,
+        chunk.byteOffset,
+        chunk.byteLength / 2
+      );
+
+      // Convert Int16 to Float32 (Web Audio API uses -1.0 to 1.0)
+      let float32Array = new Float32Array(int16Array.length);
+      for (let i = 0; i < int16Array.length; i++) {
+        // Convert 16-bit signed to float (-1.0 to 1.0)
+        float32Array[i] = int16Array[i] / 32768;
+      }
+
+      // Resample if AudioContext sample rate differs from TTS sample rate
+      const contextSampleRate = this.audioContext.sampleRate;
+      if (contextSampleRate !== this.sampleRate) {
+        const resampled = this.resample(float32Array, this.sampleRate, contextSampleRate);
+        float32Array = new Float32Array(resampled);
+      }
+
+      // Append to buffer queue
+      const newBuffer = new Float32Array(this.bufferQueue.length + float32Array.length);
+      newBuffer.set(this.bufferQueue, 0);
+      newBuffer.set(float32Array, this.bufferQueue.length);
+      this.bufferQueue = newBuffer;
+
+      const bufferMs = (this.bufferQueue.length / contextSampleRate * 1000).toFixed(0);
+      console.log(`[PcmAudioPlayer] Buffer: ${this.bufferQueue.length} samples (~${bufferMs}ms)`);
+    } catch (error) {
+      console.error('[PcmAudioPlayer] Failed to process chunk:', error);
+      this.config.onError?.(error as Error);
+    }
+  }
+
+  /**
+   * Simple linear interpolation resampling
+   * Converts audio from source sample rate to target sample rate
+   */
+  private resample(input: Float32Array, fromRate: number, toRate: number): Float32Array {
+    if (fromRate === toRate) return input;
+    
+    const ratio = fromRate / toRate;
+    const outputLength = Math.ceil(input.length / ratio);
+    const output = new Float32Array(outputLength);
+    
+    for (let i = 0; i < outputLength; i++) {
+      const srcIndex = i * ratio;
+      const srcIndexFloor = Math.floor(srcIndex);
+      const srcIndexCeil = Math.min(srcIndexFloor + 1, input.length - 1);
+      const fraction = srcIndex - srcIndexFloor;
+      
+      // Linear interpolation between samples
+      output[i] = input[srcIndexFloor] * (1 - fraction) + input[srcIndexCeil] * fraction;
+    }
+    
+    return output;
+  }
+
+  /**
+   * Mark utterance complete
+   * Don't reset any state - keep playing continuously for seamless audio
+   */
+  markUtteranceComplete(): void {
+    console.log(`[PcmAudioPlayer] Utterance complete, buffer: ${this.bufferQueue.length} samples`);
+    this.config.onUtteranceComplete?.();
+    // Don't reset anything - next utterance's audio will flow in seamlessly
+  }
+
+  /**
+   * Close AudioContext and cleanup resources
+   */
+  async close(): Promise<void> {
+    console.log('[PcmAudioPlayer] Closing...');
+
+    // Clear flush timer
+    if (this.flushTimer) {
+      clearInterval(this.flushTimer);
+      this.flushTimer = null;
+    }
+
+    // Disconnect script processor
+    if (this.scriptProcessor) {
+      this.scriptProcessor.disconnect();
+      this.scriptProcessor = null;
+    }
+
+    // Close AudioContext
+    if (this.audioContext) {
+      await this.audioContext.close();
+      this.audioContext = null;
+    }
+
+    // Clear buffer and reset state
+    this.bufferQueue = new Float32Array(0);
+    this.hasStartedPlaying = false;
+    this.isFirstUtterance = true;
+
+    console.log('[PcmAudioPlayer] Closed');
+    this.config.onPlaybackEnd?.();
+  }
+
+  /**
+   * Get AudioContext state
+   */
+  getState(): string {
+    return this.audioContext?.state || 'closed';
+  }
+}
+
+// ============================================================================
 // Factory Function
 // ============================================================================
 
 /**
- * Create appropriate audio player for the platform
+ * Create appropriate audio player for the platform and format
  * 
- * @param config - Player configuration including platform
- * @returns Platform-specific audio player instance
+ * Selection logic:
+ * - iOS + MP3: IOSAudioPlayer (Web Audio API with MP3 decoding)
+ * - iOS + PCM: PcmAudioPlayer (Web Audio API, no decoding)
+ * - Desktop + PCM: PcmAudioPlayer (lowest latency, no decoding)
+ * - Desktop + MP3: DesktopAudioPlayer (MediaSource Extensions)
+ * 
+ * @param config - Player configuration including platform and format
+ * @returns Platform and format-specific audio player instance
  */
 export function createTtsAudioPlayer(config: TtsAudioPlayerConfig): ITtsAudioPlayer {
+  const format = config.format || 'mp3'; // Default to MP3 for backward compatibility
+  
+  if (format === 'pcm') {
+    // PCM works on all platforms with Web Audio API
+    console.log('[createTtsAudioPlayer] Creating PcmAudioPlayer');
+    return new PcmAudioPlayer(config);
+  }
+  
+  // MP3 format
   if (config.platform === 'ios') {
+    console.log('[createTtsAudioPlayer] Creating IOSAudioPlayer (MP3)');
     return new IOSAudioPlayer(config);
   } else {
+    console.log('[createTtsAudioPlayer] Creating DesktopAudioPlayer (MP3)');
     return new DesktopAudioPlayer(config);
   }
 }
 
-// Export IOSAudioPlayer for backward compatibility (temporary)
-export { IOSAudioPlayer };
+// Export individual players for direct use if needed
+export { IOSAudioPlayer, DesktopAudioPlayer, PcmAudioPlayer };

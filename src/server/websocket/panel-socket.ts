@@ -41,14 +41,40 @@ export function handlePanelSocket(ws: WebSocket, request: IncomingMessage): void
   // Handle messages
   ws.on('message', async (data: Buffer | string) => {
     try {
-      // Convert to string for inspection
+      // Try to parse as JSON first (control messages)
       const dataStr = Buffer.isBuffer(data) ? data.toString('utf8') : data;
       
-      // Try to parse as JSON first (control messages)
-      // JSON messages start with '{' character
-      if (dataStr.startsWith('{')) {
-        console.log(`[PanelSocket] Received JSON message for session ${sessionId}:`, dataStr);
-        const message = JSON.parse(dataStr) as PanelToServerMessage;
+      // Attempt JSON parse - if it fails, treat as binary audio
+      let message: PanelToServerMessage | null = null;
+      try {
+        if (dataStr.startsWith('{')) {
+          message = JSON.parse(dataStr) as PanelToServerMessage;
+          console.log(`[PanelSocket] Received JSON message for session ${sessionId}:`, dataStr);
+        }
+      } catch (jsonError) {
+        // Not valid JSON - treat as binary audio data
+        if (Buffer.isBuffer(data)) {
+          sessionManager.sendAudio(sessionId, data);
+          return;
+        }
+        // If it's a string that's not JSON, that's an error
+        throw jsonError;
+      }
+      
+      // If no valid message was parsed, treat as binary audio
+      if (!message) {
+        if (Buffer.isBuffer(data)) {
+          sessionManager.sendAudio(sessionId, data);
+          return;
+        }
+        // Invalid message format
+        console.warn(`[PanelSocket] Received non-JSON, non-binary message for session ${sessionId}`);
+        return;
+      }
+      
+      // Handle the parsed JSON message
+      {
+        // Use block scope to redefine 'message' locally
 
         switch (message.type) {
           case 'start_streaming':
@@ -80,11 +106,6 @@ export function handlePanelSocket(ws: WebSocket, request: IncomingMessage): void
 
           default:
             console.warn(`[PanelSocket] Unknown message type:`, message);
-        }
-      } else {
-        // Binary audio data
-        if (Buffer.isBuffer(data)) {
-          sessionManager.sendAudio(sessionId, data);
         }
       }
     } catch (error) {

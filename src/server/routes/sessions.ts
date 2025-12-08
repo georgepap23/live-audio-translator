@@ -5,8 +5,33 @@
 import { Router, type Request, type Response } from 'express';
 import { sessionManager } from '../sessions/session-manager.js';
 import type { CreateSessionRequest, CreateSessionResponse, GetSessionResponse } from '../../shared/types.js';
+import QRCode from 'qrcode';
+import { mkdir } from 'fs/promises';
+import { join } from 'path';
+import { config } from '../config.js';
 
 export const sessionsRouter = Router();
+
+/**
+ * Generate and save QR code for session
+ */
+async function generateQRCode(sessionId: string, url: string): Promise<string> {
+  const qrDir = join(process.cwd(), 'qr');
+  await mkdir(qrDir, { recursive: true });
+
+  const pngPath = join(qrDir, `${sessionId}.png`);
+  await QRCode.toFile(pngPath, url, {
+    type: 'png',
+    width: 400,
+    margin: 2,
+    color: {
+      dark: '#000000',
+      light: '#FFFFFF',
+    },
+  });
+
+  return pngPath;
+}
 
 /**
  * POST /api/sessions - Create a new session
@@ -53,6 +78,15 @@ sessionsRouter.post('/', async (req: Request, res: Response) => {
       return;
     }
 
+    // Generate and save QR code
+    try {
+      await generateQRCode(result.sessionId, result.audienceUrl);
+      console.log(`[Sessions API] QR code generated for session ${result.sessionId}`);
+    } catch (qrError) {
+      console.error(`[Sessions API] Failed to generate QR code:`, qrError);
+      // Don't fail the request, just log the error
+    }
+
     const response: CreateSessionResponse = {
       sessionId: result.sessionId,
       audienceUrl: result.audienceUrl,
@@ -92,6 +126,8 @@ sessionsRouter.get('/:id', async (req: Request, res: Response) => {
     
     if (session) {
       const response: GetSessionResponse = {
+        audienceUrl: `${config.frontendUrl}/session/${session.dbSession.id}`,
+        panelCaptureUrl: `${config.localFrontendUrl}/panel/${session.dbSession.id}`,
         session: {
           id: session.dbSession.id,
           name: session.dbSession.name,
@@ -119,6 +155,8 @@ sessionsRouter.get('/:id', async (req: Request, res: Response) => {
     }
 
     const response: GetSessionResponse = {
+      audienceUrl: `${config.frontendUrl}/session/${dbSession.id}`,
+      panelCaptureUrl: `${config.localFrontendUrl}/panel/${dbSession.id}`,
       session: {
         id: dbSession.id,
         name: dbSession.name,
@@ -165,6 +203,20 @@ sessionsRouter.get('/', (_req: Request, res: Response) => {
   } catch (error) {
     console.error('[Sessions API] Failed to list sessions:', error);
     res.status(500).json({ error: 'Failed to list sessions' });
+  }
+});
+
+/**
+ * GET /api/sessions/:id/qr - Get QR code image
+ */
+sessionsRouter.get('/:id/qr', (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const qrPath = join(process.cwd(), 'qr', `${id}.png`);
+    res.sendFile(qrPath);
+  } catch (error) {
+    console.error('[Sessions API] Failed to serve QR code:', error);
+    res.status(404).json({ error: 'QR code not found' });
   }
 });
 

@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { SettingsPanel } from '../components/SettingsPanel';
-import { createTtsAudioPlayer, type ITtsAudioPlayer, type AudioPlayerPlatform } from '../lib/TtsAudioPlayer';
+import { createTtsAudioPlayer, type ITtsAudioPlayer, type AudioPlayerPlatform, type TtsAudioFormat } from '../lib/TtsAudioPlayer';
 import './AudiencePage.css';
 
 // Backend URL configuration
@@ -138,6 +138,8 @@ export function AudiencePage() {
   
   // Unified TTS Audio Player (handles both iOS and Desktop/Android)
   const audioPlayerRef = useRef<ITtsAudioPlayer | null>(null);
+  // Track current TTS audio format (negotiated with server)
+  const ttsFormatRef = useRef<TtsAudioFormat | null>(null);
 
   // Refs
   const wsRef = useRef<WebSocket | null>(null);
@@ -173,14 +175,31 @@ export function AudiencePage() {
     ttsEnabledRef.current = ttsEnabled;
   }, [ttsEnabled]);
 
-  // Helper to send TTS preference to server
+  // Detect platform for TTS audio player and format negotiation
+  const getAudioPlatform = useCallback((): AudioPlayerPlatform => {
+    const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+    return isIOS ? 'ios' : 'desktop';
+  }, []);
+  
+  // Get client platform string for server (for format negotiation)
+  const getClientPlatform = useCallback((): 'ios' | 'desktop' | 'android' => {
+    const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+    const isAndroid = /Android/i.test(navigator.userAgent);
+    if (isIOS) return 'ios';
+    if (isAndroid) return 'android';
+    return 'desktop';
+  }, []);
+
+  // Helper to send TTS preference to server (includes platform for format negotiation)
   const sendTtsPreference = useCallback((enabled: boolean) => {
     if (wsRef.current) {
       const readyState = wsRef.current.readyState;
       console.log(`[AudiencePage] WebSocket readyState: ${readyState} (0=CONNECTING, 1=OPEN, 2=CLOSING, 3=CLOSED)`);
       
       if (readyState === WebSocket.OPEN) {
-        const message = { type: 'tts_toggle', enabled };
+        // Include platform for format negotiation (PCM for desktop/android, MP3 for iOS)
+        const platform = getClientPlatform();
+        const message = { type: 'tts_toggle', enabled, platform };
         console.log(`[AudiencePage] Sending TTS toggle message to server:`, message);
         wsRef.current.send(JSON.stringify(message));
         console.log(`[AudiencePage] TTS toggle message sent successfully`);
@@ -190,13 +209,7 @@ export function AudiencePage() {
     } else {
       console.error(`[AudiencePage] Cannot send TTS toggle - WebSocket reference is null`);
     }
-  }, []);
-
-  // Detect platform for TTS audio player
-  const getAudioPlatform = useCallback((): AudioPlayerPlatform => {
-    const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
-    return isIOS ? 'ios' : 'desktop';
-  }, []);
+  }, [getClientPlatform]);
 
   // Check if TTS is supported in this environment
   const isTtsSupported = useCallback(() => {
@@ -210,21 +223,18 @@ export function AudiencePage() {
       return false;
     }
     
-    // iOS: Check Web Audio API support
-    if (isIOS) {
-      const hasWebAudio = !!(window.AudioContext || (window as any).webkitAudioContext);
-      if (!hasWebAudio) {
-        console.warn('[AudiencePage] Web Audio API not supported on iOS');
-        return false;
-      }
-      console.log('[AudiencePage] iOS detected - will use Web Audio API for TTS');
-      return true;
+    // All platforms now use Web Audio API (PCM player or iOS MP3 decoder)
+    // Check Web Audio API support
+    const hasWebAudio = !!(window.AudioContext || (window as any).webkitAudioContext);
+    if (!hasWebAudio) {
+      console.warn('[AudiencePage] Web Audio API not supported');
+      return false;
     }
     
-    // Desktop/Android: Check MediaSource support
-    if (!window.MediaSource) {
-      console.warn('[AudiencePage] MediaSource API not supported');
-      return false;
+    if (isIOS) {
+      console.log('[AudiencePage] iOS detected - will use Web Audio API for TTS (MP3)');
+    } else {
+      console.log('[AudiencePage] Desktop/Android detected - will use Web Audio API for TTS (PCM, lowest latency)');
     }
     
     const supportsMP3 = MediaSource.isTypeSupported('audio/mpeg');
@@ -246,50 +256,26 @@ export function AudiencePage() {
         return;
       }
       
-      // Initialize universal audio player
-      console.log('[AudiencePage] Initializing TTS Audio Player');
-      (async () => {
-        try {
-          const platform = getAudioPlatform();
-          console.log(`[AudiencePage] Detected platform: ${platform}`);
-          
-          const player = createTtsAudioPlayer({
-            platform,
-            onError: (error) => {
-              console.error('[AudiencePage] Audio Player error:', error);
-            },
-            onPlaybackStart: () => {
-              console.log('[AudiencePage] Audio playback started');
-            },
-            onPlaybackEnd: () => {
-              console.log('[AudiencePage] Audio playback ended');
-            },
-            onUtteranceComplete: () => {
-              console.log('[AudiencePage] Utterance complete');
-            },
-          });
-          
-          await player.initialize();
-          audioPlayerRef.current = player;
-          console.log('[AudiencePage] TTS Audio Player initialized successfully');
-        } catch (error) {
-          console.error('[AudiencePage] Failed to initialize Audio Player:', error);
-          setTtsEnabled(false);
-        }
-      })();
+      // TTS enabled - player will be initialized on first audio chunk (with correct format)
+      // This allows server to determine format based on client platform
+      console.log('[AudiencePage] TTS enabled - player will initialize on first audio chunk');
+      // Clear format ref so first audio chunk will initialize with correct format
+      ttsFormatRef.current = null;
     } else {
       // Cleanup when TTS is disabled
       if (audioPlayerRef.current) {
         console.log('[AudiencePage] TTS disabled, closing Audio Player');
         audioPlayerRef.current.close();
         audioPlayerRef.current = null;
+        ttsFormatRef.current = null;
       }
     }
-  }, [ttsEnabled, isTtsSupported, getAudioPlatform]);
+  }, [ttsEnabled, isTtsSupported]);
 
 
   // Handle TTS toggle
-  const handleTtsToggle = useCallback((enabled: boolean) => {
+  // IMPORTANT: This runs during user gesture (click) - AudioContext can be resumed here
+  const handleTtsToggle = useCallback(async (enabled: boolean) => {
     try {
       console.log(`[AudiencePage] TTS toggle called: ${enabled ? 'enabled' : 'disabled'}`);
       
@@ -309,6 +295,52 @@ export function AudiencePage() {
         return;
       }
       
+      // CRITICAL: Initialize audio player during user gesture (click event)
+      // AudioContext can only be resumed during user gesture in modern browsers
+      if (enabled && !audioPlayerRef.current) {
+        console.log('[AudiencePage] Initializing TTS player during user gesture...');
+        const platform = getAudioPlatform();
+        // Default to PCM for desktop/android, MP3 for iOS
+        const format: TtsAudioFormat = platform === 'ios' ? 'mp3' : 'pcm';
+        
+        try {
+          const player = createTtsAudioPlayer({
+            platform,
+            format,
+            sampleRate: 16000, // ElevenLabs pcm_16000
+            onError: (error) => {
+              console.error('[AudiencePage] Audio Player error:', error);
+            },
+            onPlaybackStart: () => {
+              console.log('[AudiencePage] Audio playback started');
+            },
+            onPlaybackEnd: () => {
+              console.log('[AudiencePage] Audio playback ended');
+            },
+            onUtteranceComplete: () => {
+              console.log('[AudiencePage] Utterance complete');
+            },
+          });
+          
+          await player.initialize();
+          audioPlayerRef.current = player;
+          ttsFormatRef.current = format;
+          console.log(`[AudiencePage] TTS Audio Player initialized during user gesture (format: ${format})`);
+        } catch (error) {
+          console.error('[AudiencePage] Failed to initialize Audio Player:', error);
+          alert('Failed to initialize audio. Please try again.');
+          return;
+        }
+      }
+      
+      // If disabling, close the player
+      if (!enabled && audioPlayerRef.current) {
+        console.log('[AudiencePage] Closing TTS player...');
+        await audioPlayerRef.current.close();
+        audioPlayerRef.current = null;
+        ttsFormatRef.current = null;
+      }
+      
       // Save to localStorage for session persistence (handles reconnects)
       // Note: New page loads always start with TTS OFF
       localStorage.setItem(TTS_PREFERENCE_KEY, enabled.toString());
@@ -323,19 +355,23 @@ export function AudiencePage() {
       // On error, ensure TTS is disabled to prevent further issues
       setTtsEnabled(false);
     }
-  }, [sendTtsPreference, isTtsSupported]);
+  }, [sendTtsPreference, isTtsSupported, getAudioPlatform]);
 
   // ============================================================================
   // TTS Audio Handlers
   // ============================================================================
 
-  // Handle TTS audio chunk from server (MP3 format)
-  // Server sends FRAME-ALIGNED chunks (complete MP3 frames only)
-  const handleTtsAudio = useCallback((base64Audio: string) => {
-    console.log(`[AudiencePage] handleTtsAudio called, ttsEnabled: ${ttsEnabled}`);
-    
-    if (!ttsEnabled || !audioPlayerRef.current) {
-      console.log('[AudiencePage] TTS disabled or player not initialized, skipping audio');
+  // Handle TTS audio chunk from server
+  // Server sends either PCM (16kHz, 16-bit) or frame-aligned MP3 chunks
+  // NOTE: Player is initialized during handleTtsToggle (user gesture) to allow AudioContext resume
+  const handleTtsAudio = useCallback(async (base64Audio: string, _format: TtsAudioFormat = 'mp3') => {
+    if (!ttsEnabled) {
+      return; // Silently skip - TTS disabled
+    }
+
+    // Player must be initialized during user gesture (handleTtsToggle)
+    if (!audioPlayerRef.current) {
+      console.warn('[AudiencePage] No audio player - user must enable TTS first');
       return;
     }
 
@@ -347,9 +383,7 @@ export function AudiencePage() {
         bytes[i] = binaryString.charCodeAt(i);
       }
       
-      console.log(`[AudiencePage] Received TTS audio chunk (${bytes.length} bytes), first bytes:`, Array.from(bytes.slice(0, 4)));
-      
-      // Add chunk to unified audio player (handles both iOS and Desktop)
+      // Add chunk to audio player
       audioPlayerRef.current.addChunk(bytes);
     } catch (error) {
       console.error('[AudiencePage] Failed to process TTS audio chunk:', error);
@@ -729,8 +763,10 @@ export function AudiencePage() {
       }
 
       case 'tts_audio': {
-        const audioMsg = message as { type: 'tts_audio'; audio: string };
-        handleTtsAudio(audioMsg.audio);
+        const audioMsg = message as { type: 'tts_audio'; audio: string; format: 'pcm' | 'mp3' };
+        // Server sends format with audio - PCM for desktop/android, MP3 for iOS
+        const format = audioMsg.format || 'mp3'; // Default to mp3 for backward compatibility
+        handleTtsAudio(audioMsg.audio, format);
         break;
       }
 

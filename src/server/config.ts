@@ -71,10 +71,14 @@ export const config = {
     apiKey: process.env.ELEVENLABS_API_KEY || '',
     defaultVoiceId: '21m00Tcm4TlvDq8ikWAM', // Rachel (multilingual, free tier)
     model: 'eleven_flash_v2_5',
+    // Speech speed multiplier (1.0 = normal)
+    // Note: Higher speeds (>1.0) may increase TTS latency on ElevenLabs
+    // Keeping at 1.0 for consistent, low-latency response times
+    speed: 1.05,
     // Language-specific voice mapping (ISO 639-1 codes)
     // Format: 'language_speakerNumber' for speaker-specific voices
     voiceMap: {
-      'en': '21m00Tcm4TlvDq8ikWAM', // Rachel - English/multilingual (fallback)
+      'en_1': '21m00Tcm4TlvDq8ikWAM', // Rachel - English/multilingual (fallback)
       'el_1': 'aTP4J5SJLQl74WTSRXKW', // Eleni - Greek speaker 2 (female)
       'el_2': '20zUtLxCwVzsFDWub4sB', // Stefanos - Greek speaker 1 (male)
       // Add more voices for additional speakers:
