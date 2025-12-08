@@ -1,259 +1,187 @@
 # Live Audio Translation
 
-Real-time live captions and translation for conference events using Soniox Speech-to-Text API.
+Real-time speech-to-text transcription and translation system for live events, conferences, and multilingual conversations.
 
-## Features
+## What It Does
 
-- **Live Captions**: Low-latency transcription with speaker diarization
-- **Live Translation**: Real-time translation to 60+ languages
-- **Custom Vocabulary**: Support for domain-specific terms, names, and brands
-- **Final vs Non-final tokens**: Clear distinction between stable and draft text
-- **WebSocket streaming**: Real-time updates to audience clients
+Captures live microphone audio, transcribes it in real-time, translates to target languages, and delivers synchronized captions and optional text-to-speech to audience members via web interface.
 
-## Project Structure
+## Key Features
 
-```
-├── bin/                          # CLI tools
-│   ├── start-session.ts          # Create sessions and generate QR codes
-│   └── test-soniox.ts            # Test Soniox connection
-├── src/
-│   ├── client/                   # React frontend (Vite)
-│   │   ├── src/
-│   │   │   ├── main.tsx          # App entry point
-│   │   │   ├── App.tsx           # Home page
-│   │   │   ├── pages/
-│   │   │   │   ├── PanelCapturePage.tsx  # Panel audio capture UI
-│   │   │   │   └── AudiencePage.tsx      # Audience captions view
-│   │   │   ├── components/
-│   │   │   │   ├── CaptionDisplay.tsx    # Caption rendering
-│   │   │   │   └── SettingsPanel.tsx     # Audience settings
-│   │   │   ├── lib/
-│   │   │   │   └── AudioStreamer.ts      # WebSocket audio streamer
-│   │   │   └── styles/
-│   │   │       └── global.css            # Global styles
-│   │   ├── package.json
-│   │   └── vite.config.ts
-│   ├── server/
-│   │   ├── app.ts                # Express server entry point
-│   │   ├── config.ts             # Environment configuration
-│   │   ├── db/
-│   │   │   └── client.ts         # Prisma client
-│   │   ├── routes/
-│   │   │   └── sessions.ts       # REST API for sessions
-│   │   ├── services/
-│   │   │   └── stt/              # STT provider abstraction
-│   │   │       ├── index.ts
-│   │   │       ├── stt-provider.ts     # Provider interface
-│   │   │       ├── stt-factory.ts      # Provider factory
-│   │   │       └── soniox-stt-service.ts  # Soniox implementation
-│   │   ├── sessions/
-│   │   │   └── session-manager.ts  # Session lifecycle management
-│   │   └── websocket/
-│   │       ├── panel-socket.ts   # Panel audio input handler
-│   │       └── audience-socket.ts # Audience client handler
-│   └── shared/
-│       └── types.ts              # Shared TypeScript types
-├── prisma/
-│   └── schema.prisma             # Database schema
-├── docs/
-│   └── features.md               # Feature documentation
-└── package.json
-```
+- **Real-time Transcription**: Low-latency speech-to-text with speaker diarization
+- **Live Translation**: Automatic translation to 60+ languages
+- **Streaming Text-to-Speech**: Progressive audio playback (MediaSource Extensions on desktop, Web Audio API on iOS)
+- **Speaker-Specific Voices**: Each speaker gets a unique voice for TTS (e.g., Greek speakers use different voices)
+- **Low Latency**: ~200-300ms from synthesis to audio playback (desktop and iOS, similar to YouTube/Spotify)
+- **Cross-Platform**: Same low-latency experience on desktop, Android, and iOS Safari
+- **Speaker Identification**: Automatic speaker diarization and labeling
+- **Web Interface**: Panel capture page for speakers, audience page for viewers
+- **Custom Vocabulary**: Support for domain-specific terms and names
 
-## Prerequisites
+## Models & Services
 
-- Node.js 18+
-- PostgreSQL database
-- Soniox API key (get one at https://soniox.com)
+### Speech-to-Text (STT)
+- **Provider**: Soniox
+- **Model**: `stt-rt-preview` (real-time)
+- **Features**: Speaker diarization, custom vocabulary, 60+ languages
 
-## Setup
+### Translation
+- **Provider**: Soniox (built-in)
+- **Languages**: 60+ supported languages
+- **Type**: Real-time incremental translation
 
-1. **Install dependencies:**
-   ```bash
-   npm install
-   ```
+### Text-to-Speech (TTS)
+- **Provider**: ElevenLabs (optional)
+- **SDK**: `@elevenlabs/elevenlabs-js` for streaming synthesis
+- **Model**: `eleven_multilingual_v2`
+- **Voice Selection**: Speaker-specific mapping based on target language and speaker number
+- **Voices**: 
+  - English: Rachel (multilingual fallback)
+  - Greek Speaker 1: Stefanos (male)
+  - Greek Speaker 2: Eleni (female)
+  - Additional speakers cycle through available voices
+- **Streaming**: Progressive audio playback (MediaSource Extensions on desktop/Android, Web Audio API on iOS)
 
-2. **Configure environment:**
-   ```bash
-   cp .env.example .env
-   # Edit .env with your settings:
-   # - SONIOX_API_KEY: Your Soniox API key
-   # - DATABASE_URL: PostgreSQL connection string
-   ```
+## Audio Data Format
 
-3. **Set up database:**
-   ```bash
-   npm run db:push
-   ```
+### Input (Microphone)
+- **Format**: PCM 16-bit signed integer (`pcm_s16le`)
+- **Sample Rate**: 16 kHz
+- **Channels**: Mono (1 channel)
+- **Chunk Size**: 1024 samples (~64ms latency)
+- **Transport**: Binary WebSocket frames or base64 JSON
 
-4. **Start the server:**
-   ```bash
-   npm run dev
-   ```
+### Output (TTS)
+- **Format**: MP3
+- **Chunk Size**: 8KB minimum (buffered on server)
+- **Transport**: Base64 encoded in JSON messages
+- **Playback**:
+  - Desktop/Android: MediaSource Extensions (MSE) for progressive streaming
+  - iOS Safari: Web Audio API (`AudioContext`) with **frame-aligned chunk decoding** via `IOSAudioPlayer` library
+- **MP3 Frame Parser**: Server-side frame boundary detection ensures complete frames sent to iOS (no broken audio)
+- **Latency**: ~200-300ms from synthesis start to first audio (desktop and iOS)
+- **Streaming**: Continuous playback as chunks arrive (no waiting for complete file)
+- **iOS Optimized**: Same low-latency experience as desktop via Web Audio API with frame-aligned streaming
 
-## Usage
+## Quick Start
 
-### Quick Start (Frontend + Backend)
-
-1. **Start the backend server:**
-   ```bash
-   npm run dev
-   ```
-
-2. **Start the frontend dev server:**
-   ```bash
-   npm run dev:client
-   ```
-
-3. **Create a session:**
-   ```bash
-   npm run start-session -- \
-     --input-lang en \
-     --target-lang el \
-     --session-name "AI Panel" \
-     --terms "Soniox,WCAG,LLM"
-   ```
-
-4. **Open the Panel Capture URL** on the machine with the microphone (e.g., `http://localhost:5173/panel/{sessionId}`)
-
-5. **Share the Audience URL** with attendees or display the QR code (e.g., `http://localhost:5173/session/{sessionId}`)
-
-6. **Click "Start Streaming"** on the Panel page and grant microphone permission
-
-### Production Build
+See [docs/quick-start-guide.md](docs/quick-start-guide.md) for setup instructions.
 
 ```bash
-# Build both server and client
-npm run build
+# Install dependencies
+npm install
 
-# Start production server
-npm run start
-```
+# Configure environment
+cp .env.example .env
+# Add: SONIOX_API_KEY, DATABASE_URL, ELEVENLABS_API_KEY (optional)
 
-### Backend Only (Terminal Output)
+# Initialize database
+npm run db:push
 
-1. **Start the server:**
-   ```bash
-   npm run dev
-   ```
-
-2. **Create a session:**
-   ```bash
-   npm run start-session -- \
-     --input-lang en \
-     --target-lang el \
-     --session-name "AI Panel" \
-     --terms "Soniox,WCAG,LLM"
-   ```
-
-3. **Test Soniox connection:**
-   ```bash
-   npm run test-soniox
-   ```
-
-4. **Test with audio file:**
-   ```bash
-   npm run test-soniox -- --audio path/to/audio.pcm --input-lang en --target-lang el
-   ```
-
-### API Endpoints
-
-| Endpoint | Method | Description |
-|----------|--------|-------------|
-| `/health` | GET | Health check |
-| `/api/sessions` | POST | Create new session |
-| `/api/sessions/:id` | GET | Get session details |
-| `/api/sessions/:id/end` | POST | End a session |
-| `/ws/panel/:sessionId` | WS | Panel audio input |
-| `/ws/audience/:sessionId` | WS | Audience updates |
-
-### CLI Options
-
-```bash
-npm run start-session -- [options]
-
-Options:
-  -i, --input-lang <code>   Input/spoken language (required)
-  -t, --target-lang <code>  Target translation language
-  -n, --session-name <name> Session name (default: "Live Session")
-  --terms <terms>           Comma-separated context terms
-  --two-way                 Enable two-way translation
-  --lang-a <code>           First language for two-way
-  --lang-b <code>           Second language for two-way
-  --server-url <url>        Backend URL (default: http://localhost:3000)
-  --no-qr                   Don't generate QR code
-  --qr-terminal             Print QR code to terminal
+# Start development servers
+npm run dev:all
 ```
 
 ## Architecture
 
-### Provider-Agnostic Design
+```
+┌─────────────┐     ┌──────────────┐     ┌─────────────┐
+│   Panel     │────▶│   Backend    │────▶│  Audience   │
+│  (Speaker)  │     │  (Server)    │     │  (Viewers)  │
+└─────────────┘     └──────────────┘     └─────────────┘
+     │                     │                     │
+     │ Audio (PCM)         │ STT + Translation   │ Captions + TTS
+     │ WebSocket           │ SessionManager       │ WebSocket
+     │                     │                     │
+     │                     ▼                     │
+     │              ┌──────────────┐            │
+     │              │   Soniox      │            │
+     │              │   ElevenLabs  │            │
+     └──────────────▶   PostgreSQL  ◀────────────┘
+```
 
-The STT service layer is designed to be provider-agnostic:
+## Project Structure
 
-- `SttProvider` interface defines the contract
-- `SonioxSttProvider` implements Soniox-specific logic
-- `getSttProvider()` factory returns the configured provider
-- Switch providers via `STT_PROVIDER` environment variable
+```
+├── src/
+│   ├── client/          # React frontend (Vite)
+│   │   ├── pages/       # PanelCapturePage, AudiencePage
+│   │   └── lib/         # AudioStreamer (audio capture)
+│   ├── server/          # Node.js backend (Express)
+│   │   ├── services/    # STT/TTS providers
+│   │   ├── sessions/    # SessionManager
+│   │   └── websocket/   # Panel/Audience handlers
+│   └── shared/          # TypeScript types
+├── prisma/              # Database schema
+└── docs/                # Documentation
+```
 
-### WebSocket Protocol
+## Environment Variables
 
-**Panel → Server:**
-- `start_streaming`: Begin STT session (includes `audioFormat`: `webm_opus` or `pcm_s16le`)
-- `stop_streaming`: End STT session
-- `audio_chunk`: Base64-encoded audio (for JSON mode)
-- Binary frames: Direct audio chunks (for binary mode)
+```bash
+# Required
+SONIOX_API_KEY=your_soniox_key
+DATABASE_URL=postgresql://user:pass@localhost:5432/dbname
 
-**Server → Audience:**
-- `state`: Initial session state with recent tokens
-- `tokens`: Incremental token updates
-- `utterance_finalized`: Complete utterance
-- `session_ended`: Session has ended
+# Optional (for TTS)
+ELEVENLABS_API_KEY=your_elevenlabs_key
 
-### Frontend Pages
+# Optional (for mobile TTS via HTTPS)
+NGROK_URL=https://your-ngrok-url.ngrok-free.app
+```
 
-**Panel Capture Page** (`/panel/:sessionId`)
-- Audio level visualization
-- Start/Stop streaming controls
-- Session info display
-- Audience URL sharing
+### Mobile TTS Requirement
 
-**Audience Page** (`/session/:sessionId`)
-- Live caption display with speaker labels
-- Settings panel:
-  - Display mode: Original, Translation, Both
-  - Caption mode: Show live updates or final only
-  - Font size: Small, Medium, Large
-- Auto-reconnect on disconnect
+**iOS/Android devices require HTTPS for Text-to-Speech.** Desktop browsers work over HTTP.
 
-### Token Types
+To enable TTS on mobile, you need **two ngrok tunnels** (frontend + backend):
 
-Tokens from Soniox include:
-- `isFinal`: `true` = stable, `false` = may change
-- `translationStatus`: `NONE`, `ORIGINAL`, or `TRANSLATION`
-- `speaker`: Speaker ID for diarization
-- `language`: Detected language code
+#### Quick Setup (Two Free Accounts)
+1. Install ngrok: `brew install ngrok` (macOS)
+2. Create **two** free ngrok accounts (different emails):
+   - Account 1 (Frontend): https://dashboard.ngrok.com/signup
+   - Account 2 (Backend): Sign up with different email
+3. Get both authtokens and add to `ngrok.yml`:
+   ```yaml
+   authtoken_frontend: YOUR_FRONTEND_TOKEN
+   authtoken_backend: YOUR_BACKEND_TOKEN
+   ```
+4. Start both tunnels:
+   - Terminal 3: `./bin/start-ngrok-frontend.sh`
+   - Terminal 4: `./bin/start-ngrok-backend.sh`
+5. Add both HTTPS URLs to `.env`:
+   ```bash
+   NGROK_URL=https://frontend-url.ngrok-free.app
+   VITE_BACKEND_URL=https://backend-url.ngrok-free.app
+   ```
+6. Restart servers - mobile TTS now works!
 
-## Development Stages
+**Why two accounts?** Free ngrok limits one tunnel per account. Two accounts = two separate domains.
 
-- [x] **Stage 1**: Backend server with terminal output
-- [x] **Stage 2**: Web frontend (audience + panel capture)
-- [ ] **Stage 3**: Docker deployment
+See [docs/quick-start-guide.md](docs/quick-start-guide.md) for detailed instructions.
+
+## API Endpoints
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/api/sessions` | POST | Create session |
+| `/api/sessions/:id` | GET | Get session |
+| `/ws/panel/:id` | WS | Panel audio input |
+| `/ws/audience/:id` | WS | Audience updates |
 
 ## Scripts
 
-| Script | Description |
+| Command | Description |
 |--------|-------------|
-| `npm run dev` | Start backend dev server |
-| `npm run dev:client` | Start frontend dev server |
-| `npm run dev:all` | Start both servers concurrently |
-| `npm run build` | Build both server and client |
-| `npm run start` | Run production server |
-| `npm run start-session` | Create new session via CLI |
-| `npm run test-soniox` | Test Soniox connection |
-| `npm run db:push` | Push Prisma schema to database |
-| `npm run db:studio` | Open Prisma Studio |
-| `npm run client:install` | Install client dependencies |
+| `npm run dev:all` | Start both servers |
+| `npm run build` | Build for production |
+| `npm run start-session` | Create session via CLI |
+| `npm run db:studio` | Open database viewer |
+
+## Documentation
+
+- [Quick Start Guide](docs/quick-start-guide.md)
+- [Pipeline Overview](docs/pipeline.md)
 
 ## License
 

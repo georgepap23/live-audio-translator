@@ -10,6 +10,9 @@ interface SettingsPanelProps {
   fontSize: FontSize;
   onFontSizeChange: (size: FontSize) => void;
   hasTranslation: boolean;
+  // TTS settings
+  ttsEnabled?: boolean;
+  onTtsToggle?: (enabled: boolean) => void;
 }
 
 export function SettingsPanel({
@@ -18,6 +21,8 @@ export function SettingsPanel({
   fontSize,
   onFontSizeChange,
   hasTranslation,
+  ttsEnabled,
+  onTtsToggle,
 }: SettingsPanelProps) {
   const [isOpen, setIsOpen] = useState(false);
 
@@ -84,6 +89,36 @@ export function SettingsPanel({
               </button>
             </div>
           </div>
+
+          {/* TTS Toggle (if available and has translation) */}
+          {hasTranslation && onTtsToggle && (
+            <div className="setting-group">
+              <label className="setting-label">Audio Playback</label>
+              <div className="button-group">
+                <button
+                  className={`btn-option ${ttsEnabled ? '' : 'active'}`}
+                  onClick={() => {
+                    console.log('[SettingsPanel] TTS Off button clicked');
+                    onTtsToggle(false);
+                  }}
+                >
+                  Off
+                </button>
+                <button
+                  className={`btn-option ${ttsEnabled ? 'active' : ''}`}
+                  onClick={() => {
+                    console.log('[SettingsPanel] TTS On button clicked');
+                    onTtsToggle(true);
+                  }}
+                >
+                  🔊 On
+                </button>
+              </div>
+              {ttsEnabled && (
+                <p className="setting-hint">Translation will be spoken aloud</p>
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>

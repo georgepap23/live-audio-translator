@@ -7,14 +7,15 @@ import './PanelCapturePage.css';
 // In development: use direct connection (or VITE_BACKEND_URL if set)
 // In production: use same origin (frontend served by backend)
 const getBackendUrl = () => {
-  if (import.meta.env.VITE_BACKEND_URL) {
-    return import.meta.env.VITE_BACKEND_URL;
-  }
-  // In production, frontend is served by backend, so use same origin
+  // Production: use same origin (frontend served by backend)
   if (import.meta.env.PROD) {
     return window.location.origin;
   }
-  // In development, connect directly to backend (avoids WebSocket proxy issues)
+  
+  // Development: Panel page ALWAYS uses localhost backend
+  // (Panel page runs on same machine as backend)
+  // VITE_BACKEND_URL is for Audience page only (remote devices via ngrok)
+  console.log('[PanelCapturePage] Using localhost backend (panel runs on same machine)');
   return 'http://localhost:3000';
 };
 

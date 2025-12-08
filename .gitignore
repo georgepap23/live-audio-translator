@@ -34,3 +34,6 @@ coverage/
 tmp/
 temp/
 
+# Ngrok config (contains authtoken)
+ngrok.yml
+

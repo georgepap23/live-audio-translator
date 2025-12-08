@@ -82,7 +82,7 @@ app.get('/api/metrics/:sessionId', async (req, res) => {
         data: {
           sessionId: metrics.sessionId,
           durationMs: metrics.durationMs,
-          stages: metrics.stages,
+          stages: JSON.parse(JSON.stringify(metrics.stages)), // Convert to JSON-compatible type
           totalSamples: metrics.summary.totalSamples,
           avgEndToEndLatency: metrics.summary.avgEndToEndLatency,
           avgSonioxLatency: metrics.summary.avgSonioxLatency,

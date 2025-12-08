@@ -4,20 +4,20 @@
 
 :root {
   /* Color palette - Dark theme optimized for readability */
-  --color-bg-primary: #0a0a0f;
-  --color-bg-secondary: #12121a;
-  --color-bg-tertiary: #1a1a24;
-  --color-bg-elevated: #22222e;
+  --color-bg-primary: #0A1F44;
+  --color-bg-secondary: #1A3355;
+  --color-bg-tertiary: #1A3355;
+  --color-bg-elevated: #1A3355;
   
-  --color-text-primary: #f0f0f5;
-  --color-text-secondary: #a0a0b0;
-  --color-text-muted: #606070;
+  --color-text-primary: #FFFFFF;
+  --color-text-secondary: #B0C4DE;
+  --color-text-muted: #8A9BB2;
   
-  --color-accent-primary: #6366f1;
-  --color-accent-secondary: #8b5cf6;
-  --color-accent-success: #10b981;
-  --color-accent-warning: #f59e0b;
-  --color-accent-error: #ef4444;
+  --color-accent-primary: #376996;
+  --color-accent-secondary: #2B6CB0;
+  --color-accent-success: #27AE60;
+  --color-accent-warning: #F39C12;
+  --color-accent-error: #E74C3C;
   
   /* Speaker colors */
   --color-speaker-1: #3b82f6;

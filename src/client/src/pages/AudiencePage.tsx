@@ -1,20 +1,46 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { SettingsPanel } from '../components/SettingsPanel';
+import { createTtsAudioPlayer, type ITtsAudioPlayer, type AudioPlayerPlatform } from '../lib/TtsAudioPlayer';
 import './AudiencePage.css';
 
 // Backend URL configuration
 const getBackendUrl = () => {
+  // Highest priority: explicit environment variable (required for ngrok backend)
   if (import.meta.env.VITE_BACKEND_URL) {
     return import.meta.env.VITE_BACKEND_URL;
   }
+  
+  // Production: use same origin (frontend served by backend)
   if (import.meta.env.PROD) {
     return window.location.origin;
   }
-  return 'http://localhost:3000';
+  
+  // Development: detect network access and use appropriate backend URL
+  const hostname = window.location.hostname;
+  
+  // If accessing via localhost/127.0.0.1, use localhost backend
+  if (hostname === 'localhost' || hostname === '127.0.0.1') {
+    return 'http://localhost:3000';
+  }
+  
+  // If accessing via ngrok domain, backend URL MUST be set via VITE_BACKEND_URL
+  if (hostname.includes('ngrok')) {
+    console.error('[AudiencePage] Accessing via ngrok but VITE_BACKEND_URL not set!');
+    console.error('[AudiencePage] Please set VITE_BACKEND_URL in .env and restart frontend');
+    // Fallback to localhost (will fail from remote devices)
+    return 'http://localhost:3000';
+  }
+  
+  // If accessing via network IP (e.g., 192.168.x.x), use that IP for backend
+  // This allows other devices on the network to connect
+  return `http://${hostname}:3000`;
 };
 
 const BACKEND_URL = getBackendUrl();
+
+// LocalStorage key for TTS preference
+const TTS_PREFERENCE_KEY = 'audienceTtsEnabled';
 
 // ============================================================================
 // Types
@@ -106,11 +132,19 @@ export function AudiencePage() {
   const showOnlyFinal = true;
   const [fontSize, setFontSize] = useState<'small' | 'medium' | 'large'>('medium');
 
+  // TTS (Text-to-Speech) state - Default OFF for all clients
+  // Each client starts fresh and joins audio stream from the moment they enable TTS
+  const [ttsEnabled, setTtsEnabled] = useState(false);
+  
+  // Unified TTS Audio Player (handles both iOS and Desktop/Android)
+  const audioPlayerRef = useRef<ITtsAudioPlayer | null>(null);
+
   // Refs
   const wsRef = useRef<WebSocket | null>(null);
   const captionsEndRef = useRef<HTMLDivElement>(null);
   const speakerColorsRef = useRef<Map<string, string>>(new Map());
   const processedMessageIds = useRef<Set<string>>(new Set()); // Track processed messages to avoid duplicates
+  const ttsEnabledRef = useRef<boolean>(ttsEnabled); // Track latest TTS state for reconnections
 
   // ============================================================================
   // Helper Functions
@@ -129,6 +163,211 @@ export function AudiencePage() {
     const speakerNum = parseInt(speaker) || 1;
     return `Speaker ${speakerNum}`;
   }, []);
+
+  // ============================================================================
+  // TTS (Text-to-Speech) Functions
+  // ============================================================================
+
+  // Keep ref in sync with state for WebSocket reconnections
+  useEffect(() => {
+    ttsEnabledRef.current = ttsEnabled;
+  }, [ttsEnabled]);
+
+  // Helper to send TTS preference to server
+  const sendTtsPreference = useCallback((enabled: boolean) => {
+    if (wsRef.current) {
+      const readyState = wsRef.current.readyState;
+      console.log(`[AudiencePage] WebSocket readyState: ${readyState} (0=CONNECTING, 1=OPEN, 2=CLOSING, 3=CLOSED)`);
+      
+      if (readyState === WebSocket.OPEN) {
+        const message = { type: 'tts_toggle', enabled };
+        console.log(`[AudiencePage] Sending TTS toggle message to server:`, message);
+        wsRef.current.send(JSON.stringify(message));
+        console.log(`[AudiencePage] TTS toggle message sent successfully`);
+      } else {
+        console.warn(`[AudiencePage] Cannot send TTS toggle - WebSocket not open (state: ${readyState})`);
+      }
+    } else {
+      console.error(`[AudiencePage] Cannot send TTS toggle - WebSocket reference is null`);
+    }
+  }, []);
+
+  // Detect platform for TTS audio player
+  const getAudioPlatform = useCallback((): AudioPlayerPlatform => {
+    const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+    return isIOS ? 'ios' : 'desktop';
+  }, []);
+
+  // Check if TTS is supported in this environment
+  const isTtsSupported = useCallback(() => {
+    const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+    const isAndroid = /Android/i.test(navigator.userAgent);
+    const isMobile = isIOS || isAndroid;
+    const isSecure = window.location.protocol === 'https:' || window.location.hostname === 'localhost';
+    
+    if (isMobile && !isSecure) {
+      console.warn('[AudiencePage] TTS requires HTTPS on mobile devices');
+      return false;
+    }
+    
+    // iOS: Check Web Audio API support
+    if (isIOS) {
+      const hasWebAudio = !!(window.AudioContext || (window as any).webkitAudioContext);
+      if (!hasWebAudio) {
+        console.warn('[AudiencePage] Web Audio API not supported on iOS');
+        return false;
+      }
+      console.log('[AudiencePage] iOS detected - will use Web Audio API for TTS');
+      return true;
+    }
+    
+    // Desktop/Android: Check MediaSource support
+    if (!window.MediaSource) {
+      console.warn('[AudiencePage] MediaSource API not supported');
+      return false;
+    }
+    
+    const supportsMP3 = MediaSource.isTypeSupported('audio/mpeg');
+    if (!supportsMP3) {
+      console.warn('[AudiencePage] Browser does not support MP3 playback via MediaSource');
+      return false;
+    }
+    
+    return true;
+  }, []);
+
+  // Initialize audio system when TTS is enabled
+  useEffect(() => {
+    if (ttsEnabled) {
+      // Check support before initializing
+      if (!isTtsSupported()) {
+        console.error('[AudiencePage] TTS enabled but not supported, disabling');
+        setTtsEnabled(false);
+        return;
+      }
+      
+      // Initialize universal audio player
+      console.log('[AudiencePage] Initializing TTS Audio Player');
+      (async () => {
+        try {
+          const platform = getAudioPlatform();
+          console.log(`[AudiencePage] Detected platform: ${platform}`);
+          
+          const player = createTtsAudioPlayer({
+            platform,
+            onError: (error) => {
+              console.error('[AudiencePage] Audio Player error:', error);
+            },
+            onPlaybackStart: () => {
+              console.log('[AudiencePage] Audio playback started');
+            },
+            onPlaybackEnd: () => {
+              console.log('[AudiencePage] Audio playback ended');
+            },
+            onUtteranceComplete: () => {
+              console.log('[AudiencePage] Utterance complete');
+            },
+          });
+          
+          await player.initialize();
+          audioPlayerRef.current = player;
+          console.log('[AudiencePage] TTS Audio Player initialized successfully');
+        } catch (error) {
+          console.error('[AudiencePage] Failed to initialize Audio Player:', error);
+          setTtsEnabled(false);
+        }
+      })();
+    } else {
+      // Cleanup when TTS is disabled
+      if (audioPlayerRef.current) {
+        console.log('[AudiencePage] TTS disabled, closing Audio Player');
+        audioPlayerRef.current.close();
+        audioPlayerRef.current = null;
+      }
+    }
+  }, [ttsEnabled, isTtsSupported, getAudioPlatform]);
+
+
+  // Handle TTS toggle
+  const handleTtsToggle = useCallback((enabled: boolean) => {
+    try {
+      console.log(`[AudiencePage] TTS toggle called: ${enabled ? 'enabled' : 'disabled'}`);
+      
+      // If trying to enable, check if TTS is supported first
+      if (enabled && !isTtsSupported()) {
+        const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+        const isSecure = window.location.protocol === 'https:';
+        
+        let errorMessage = 'Text-to-Speech is not supported in this browser.';
+        
+        if (isMobile && !isSecure) {
+          errorMessage = 'Text-to-Speech requires HTTPS on mobile devices.\n\nPlease access this page using HTTPS or use a desktop browser.';
+        }
+        
+        alert(errorMessage);
+        console.error('[AudiencePage] TTS not supported:', errorMessage);
+        return;
+      }
+      
+      // Save to localStorage for session persistence (handles reconnects)
+      // Note: New page loads always start with TTS OFF
+      localStorage.setItem(TTS_PREFERENCE_KEY, enabled.toString());
+      console.log(`[AudiencePage] Saved TTS preference to localStorage: ${enabled}`);
+      
+      setTtsEnabled(enabled);
+      
+      // Send preference to server - client joins audio stream from this moment forward
+      sendTtsPreference(enabled);
+    } catch (error) {
+      console.error('[AudiencePage] Error in handleTtsToggle:', error);
+      // On error, ensure TTS is disabled to prevent further issues
+      setTtsEnabled(false);
+    }
+  }, [sendTtsPreference, isTtsSupported]);
+
+  // ============================================================================
+  // TTS Audio Handlers
+  // ============================================================================
+
+  // Handle TTS audio chunk from server (MP3 format)
+  // Server sends FRAME-ALIGNED chunks (complete MP3 frames only)
+  const handleTtsAudio = useCallback((base64Audio: string) => {
+    console.log(`[AudiencePage] handleTtsAudio called, ttsEnabled: ${ttsEnabled}`);
+    
+    if (!ttsEnabled || !audioPlayerRef.current) {
+      console.log('[AudiencePage] TTS disabled or player not initialized, skipping audio');
+      return;
+    }
+
+    try {
+      // Decode base64 to binary
+      const binaryString = atob(base64Audio);
+      const bytes = new Uint8Array(binaryString.length);
+      for (let i = 0; i < binaryString.length; i++) {
+        bytes[i] = binaryString.charCodeAt(i);
+      }
+      
+      console.log(`[AudiencePage] Received TTS audio chunk (${bytes.length} bytes), first bytes:`, Array.from(bytes.slice(0, 4)));
+      
+      // Add chunk to unified audio player (handles both iOS and Desktop)
+      audioPlayerRef.current.addChunk(bytes);
+    } catch (error) {
+      console.error('[AudiencePage] Failed to process TTS audio chunk:', error);
+    }
+  }, [ttsEnabled]);
+
+  // Handle TTS end - mark utterance complete
+  const handleTtsEnd = useCallback(() => {
+    if (!ttsEnabled || !audioPlayerRef.current) {
+      console.log('[AudiencePage] TTS disabled or player not initialized, skipping TTS end');
+      return;
+    }
+    
+    console.log('[AudiencePage] TTS synthesis complete for this utterance');
+    
+    // Mark utterance complete (player stays active for next utterance)
+    audioPlayerRef.current.markUtteranceComplete();
+  }, [ttsEnabled]);
 
   // ============================================================================
   // OPTIMIZED Token Processing (Dialogue-style turns)
@@ -399,8 +638,14 @@ export function AudiencePage() {
   // ============================================================================
 
   const handleServerMessage = useCallback((message: { type: string; [key: string]: unknown }) => {
-    switch (message.type) {
-      case 'state': {
+    try {
+      if (!message || !message.type) {
+        console.error('[AudiencePage] Invalid message received:', message);
+        return;
+      }
+      
+      switch (message.type) {
+        case 'state': {
         interface DialogueBufferTurn {
           id: string;
           speakerId: string;
@@ -482,8 +727,38 @@ export function AudiencePage() {
         setError(message.message as string);
         break;
       }
+
+      case 'tts_audio': {
+        const audioMsg = message as { type: 'tts_audio'; audio: string };
+        handleTtsAudio(audioMsg.audio);
+        break;
+      }
+
+      case 'tts_start': {
+        console.log('[AudiencePage] TTS synthesis started for new utterance');
+        
+        // Skip if TTS is disabled
+        if (!ttsEnabled) {
+          console.log('[AudiencePage] TTS disabled, skipping TTS start');
+          break;
+        }
+        
+        // Audio player is persistent - ready for new utterance chunks
+        // No action needed here, player will handle incoming chunks
+        break;
+      }
+
+      case 'tts_end': {
+        console.log('[AudiencePage] TTS synthesis ended');
+        handleTtsEnd();
+        break;
+      }
     }
-  }, [processTokens, processHistory]);
+    } catch (error) {
+      console.error('[AudiencePage] Error handling server message:', error, message);
+      // Don't crash the entire page - continue processing other messages
+    }
+  }, [processTokens, processHistory, handleTtsAudio, handleTtsEnd, ttsEnabled]);
 
   // ============================================================================
   // Effects
@@ -525,6 +800,16 @@ export function AudiencePage() {
       ws.onopen = () => {
         console.log('[Audience] WebSocket connected');
         setConnectionStatus('connected');
+        
+        // Re-send TTS preference if user has enabled it during this session
+        // This handles reconnections while maintaining user's choice
+        // Use ref to get latest state (avoids stale closure)
+        if (ttsEnabledRef.current) {
+          console.log('[Audience] Re-sending TTS preference on reconnect: enabled');
+          sendTtsPreference(true);
+        } else {
+          console.log('[Audience] TTS disabled, not sending preference');
+        }
       };
 
       ws.onclose = () => {
@@ -544,9 +829,18 @@ export function AudiencePage() {
           const message = JSON.parse(event.data);
           handleServerMessage(message);
         } catch (e) {
-          console.error('[Audience] Failed to parse message:', e);
+          console.error('[Audience] Failed to parse WebSocket message:', e);
+          console.error('[Audience] Raw message data (first 500 chars):', 
+            typeof event.data === 'string' ? event.data.substring(0, 500) : event.data);
+          // Don't throw - continue processing other messages
+          // Don't let parse errors crash the entire connection
         }
       };
+
+      // Add error event listener to prevent crashes
+      ws.addEventListener('error', (error) => {
+        console.error('[Audience] WebSocket error event:', error);
+      });
     };
 
     connect();
@@ -594,6 +888,8 @@ export function AudiencePage() {
           fontSize={fontSize}
           onFontSizeChange={setFontSize}
           hasTranslation={!!session?.targetLanguage}
+          ttsEnabled={ttsEnabled}
+          onTtsToggle={handleTtsToggle}
         />
       </header>
 

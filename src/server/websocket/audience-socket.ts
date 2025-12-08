@@ -63,6 +63,19 @@ export function handleAudienceSocket(ws: WebSocket, request: IncomingMessage): v
           }
           break;
 
+        case 'tts_toggle':
+          // Update TTS preference for this client
+          console.log(`[AudienceSocket] Received tts_toggle message:`, message);
+          if (subscribedSessionId) {
+            const enabled = (message as { enabled: boolean }).enabled;
+            console.log(`[AudienceSocket] Processing TTS toggle for session ${subscribedSessionId}: ${enabled ? 'enabled' : 'disabled'}`);
+            sessionManager.setClientTtsPreference(subscribedSessionId, ws, enabled);
+            console.log(`[AudienceSocket] TTS preference set successfully`);
+          } else {
+            console.warn(`[AudienceSocket] Cannot set TTS preference - no subscribed session`);
+          }
+          break;
+
         default:
           console.warn(`[AudienceSocket] Unknown message type:`, message);
       }

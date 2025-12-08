@@ -113,13 +113,17 @@ export type ServerToAudienceMessage =
   | { type: 'tokens'; tokens: SttToken[] }
   | { type: 'utterance_finalized'; utteranceId: string; text: string; translatedText?: string; speaker?: string }
   | { type: 'session_ended' }
-  | { type: 'error'; message: string };
+  | { type: 'error'; message: string }
+  | { type: 'tts_audio'; audio: string } // Base64 encoded MP3 audio chunk
+  | { type: 'tts_start' } // TTS synthesis started
+  | { type: 'tts_end' }; // TTS synthesis ended
 
 // Audience → Server messages
 export type AudienceToServerMessage =
   | { type: 'subscribe'; sessionId: string }
   | { type: 'unsubscribe' }
-  | { type: 'metrics'; stage: string; latencyMs: number };
+  | { type: 'metrics'; stage: string; latencyMs: number }
+  | { type: 'tts_toggle'; enabled: boolean }; // Enable/disable TTS for this client
 
 // ============================================================================
 // API Types

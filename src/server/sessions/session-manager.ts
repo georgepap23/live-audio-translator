@@ -14,6 +14,7 @@ import type WebSocket from 'ws';
 import { prisma } from '../db/client.js';
 import { config } from '../config.js';
 import { getSttProvider, type SttSession } from '../services/stt/index.js';
+import { getTtsProvider, type TtsSession } from '../services/tts/index.js';
 import type { 
   SessionConfig, 
   SttToken, 
@@ -74,6 +75,11 @@ interface ActiveSession {
   // IN-MEMORY dialogue buffer - keeps conversation turns for new/refreshing clients
   dialogueBuffer: DialogueTurn[];
   lastSpeakerId: string | null;
+  
+  // TTS (Text-to-Speech) support
+  ttsSession: TtsSession | null;
+  audienceTtsEnabled: Map<WebSocket, boolean>; // Track TTS preference per client (Option A)
+  speakerVoiceMap: Map<string, string>; // Map speaker ID to voice key (e.g., '1' -> 'el_1', '2' -> 'el_2')
 }
 
 /**
@@ -105,10 +111,16 @@ const SPEAKER_COLORS = [
 class SessionManager extends EventEmitter {
   private sessions: Map<string, ActiveSession> = new Map();
   private sttProvider = getSttProvider();
+  private ttsProvider = getTtsProvider();
 
   constructor() {
     super();
     console.log(`[SessionManager] Initialized with STT provider: ${this.sttProvider.name}`);
+    if (this.ttsProvider) {
+      console.log(`[SessionManager] TTS enabled with provider: ${this.ttsProvider.name}`);
+    } else {
+      console.log(`[SessionManager] TTS disabled (no API key configured)`);
+    }
   }
 
   /**
@@ -152,12 +164,17 @@ class SessionManager extends EventEmitter {
       speakers: new Map(),
       dialogueBuffer: [],
       lastSpeakerId: null,
+      ttsSession: null,
+      audienceTtsEnabled: new Map(),
+      speakerVoiceMap: new Map(), // Speaker ID -> voice key mapping
     };
 
     this.sessions.set(dbSession.id, activeSession);
 
+    // Use network IP for audience (QR codes, other devices)
     const audienceUrl = `${config.frontendUrl}/session/${dbSession.id}`;
-    const panelCaptureUrl = `${config.frontendUrl}/panel/${dbSession.id}`;
+    // Use localhost for panel (requires microphone access)
+    const panelCaptureUrl = `${config.localFrontendUrl}/panel/${dbSession.id}`;
 
     console.log(`[SessionManager] Created session ${dbSession.id}: "${sessionConfig.name}"`);
     this.emit('session:created', dbSession.id);
@@ -235,6 +252,68 @@ class SessionManager extends EventEmitter {
         console.log(`[SessionManager] STT connection ended for session ${sessionId}`);
         session.sttSession = null;
       });
+
+      // Initialize TTS session if provider is available
+      if (this.ttsProvider) {
+        console.log(`[SessionManager] Initializing TTS for session ${sessionId}`);
+        try {
+          // Determine which language to use for TTS (prefer target language for translation)
+          const ttsLanguage = session.dbSession.targetLanguage || session.dbSession.inputLanguage;
+          
+          // Select voice ID based on language (use language-specific voice if available)
+          let voiceId = config.elevenlabs.defaultVoiceId;
+          let voiceKey = ttsLanguage;
+          
+          // Handle gender-specific voices (e.g., el_ma, el_fe)
+          // For Greek (el), default to male voice (el_ma) if no gender-specific key found
+          if (ttsLanguage === 'el' && !config.elevenlabs.voiceMap[ttsLanguage]) {
+            voiceKey = 'el_ma'; // Default to male Greek voice
+          }
+          
+          if (voiceKey && config.elevenlabs.voiceMap[voiceKey]) {
+            voiceId = config.elevenlabs.voiceMap[voiceKey];
+            console.log(`[SessionManager] Using language-specific voice for ${voiceKey}: ${voiceId}`);
+          } else {
+            console.log(`[SessionManager] Using default multilingual voice: ${voiceId}`);
+          }
+          
+          const ttsConfig = {
+            sessionId,
+            language: ttsLanguage,
+            model: config.elevenlabs.model,
+            voiceId,
+          };
+          
+          session.ttsSession = await this.ttsProvider.createSession(ttsConfig);
+          
+          // Set up TTS event handlers
+          session.ttsSession.on('audio', (audioChunk: Buffer) => {
+            // Convert audio chunk to base64 for JSON transport
+            const base64Audio = audioChunk.toString('base64');
+            
+            // Broadcast to clients with TTS enabled (Option A - bandwidth efficient)
+            this.broadcastTtsAudio(sessionId, base64Audio);
+          });
+          
+          session.ttsSession.on('start', () => {
+            this.broadcastToAudienceTtsEnabled(sessionId, { type: 'tts_start' });
+          });
+          
+          session.ttsSession.on('end', () => {
+            this.broadcastToAudienceTtsEnabled(sessionId, { type: 'tts_end' });
+          });
+          
+          session.ttsSession.on('error', (error: Error) => {
+            console.error(`[SessionManager] TTS error for session ${sessionId}:`, error);
+            // Don't emit error - TTS is optional, shouldn't break session
+          });
+          
+          console.log(`[SessionManager] TTS initialized for session ${sessionId}`);
+        } catch (error) {
+          console.error(`[SessionManager] Failed to initialize TTS for session ${sessionId}:`, error);
+          // Don't throw - TTS is optional
+        }
+      }
 
       // Update session status in database
       await prisma.session.update({
@@ -342,6 +421,29 @@ class SessionManager extends EventEmitter {
           displayName: speaker.displayName,
           color: speaker.color,
         });
+        
+        // Assign voice to speaker based on target language and speaker number
+        const ttsLanguage = session.dbSession.targetLanguage || session.dbSession.inputLanguage;
+        if (ttsLanguage && !session.speakerVoiceMap.has(token.speaker)) {
+          // Build voice key: language + speaker number (e.g., 'el_1', 'el_2', 'el_3', 'el_4')
+          const voiceKey = `${ttsLanguage}_${speakerNumber}`;
+          
+          // Check if this voice key exists in the voice map
+          if (config.elevenlabs.voiceMap[voiceKey]) {
+            session.speakerVoiceMap.set(token.speaker, voiceKey);
+            console.log(`[SessionManager] Assigned voice ${voiceKey} to speaker ${token.speaker} (Speaker ${speakerNumber})`);
+          } else {
+            // Fallback: cycle through available voices for this language
+            const languageVoices = Object.keys(config.elevenlabs.voiceMap).filter(k => k.startsWith(`${ttsLanguage}_`));
+            if (languageVoices.length > 0) {
+              const fallbackVoiceKey = languageVoices[(speakerNumber - 1) % languageVoices.length];
+              session.speakerVoiceMap.set(token.speaker, fallbackVoiceKey);
+              console.log(`[SessionManager] Assigned voice ${fallbackVoiceKey} to speaker ${token.speaker} (cycling through ${languageVoices.length} available voices)`);
+            } else {
+              console.log(`[SessionManager] No language-specific voices found for ${ttsLanguage}, will use default`);
+            }
+          }
+        }
       }
     }
 
@@ -391,9 +493,6 @@ class SessionManager extends EventEmitter {
 
     // Emit event (for debugging/logging)
     this.emit('tokens', sessionId, tokens);
-
-    // Log to terminal for debugging
-    this.logTokensToTerminal(sessionId, tokens);
 
     // ========================================================================
     // STEP 4: DEFER DATABASE OPERATIONS (async, fire-and-forget)
@@ -590,23 +689,6 @@ class SessionManager extends EventEmitter {
   }
 
   /**
-   * Log tokens to terminal for debugging
-   */
-  private logTokensToTerminal(_sessionId: string, tokens: SttToken[]): void {
-    for (const token of tokens) {
-      const speakerNumber = token.speaker ? (parseInt(token.speaker) || 1) : 0;
-      const speakerLabel = token.speaker ? `[Speaker ${speakerNumber}]` : '';
-      const finalLabel = token.isFinal ? '✓' : '○';
-      const translationLabel = token.translationStatus === 'TRANSLATION' ? '🌐' : '';
-      const langLabel = token.language ? `(${token.language})` : '';
-      
-      console.log(
-        `${finalLabel} ${speakerLabel} ${translationLabel}${langLabel}: ${token.text}`
-      );
-    }
-  }
-
-  /**
    * Group final tokens into utterances and save them to the database
    * An utterance is a complete spoken segment, typically grouped by:
    * - Same speaker
@@ -750,6 +832,19 @@ class SessionManager extends EventEmitter {
           });
 
           console.log(`[SessionManager] Created utterance ${utterance.id} for session ${sessionId}: "${textOriginal}" | "${textTranslated || '(no translation)'}"`);
+          
+          // Trigger TTS for translated text (async, non-blocking)
+          // Only call API if at least one client has TTS enabled
+          const hasTtsEnabledClients = Array.from(session.audienceTtsEnabled.values()).some(v => v === true);
+          if (textTranslated && session.ttsSession && hasTtsEnabledClients) {
+            const speakerId = firstToken.speaker || null;
+            this.synthesizeTtsAsync(sessionId, textTranslated, speakerId).catch(error => {
+              console.error(`[SessionManager] TTS synthesis failed for session ${sessionId}:`, error);
+              // Don't throw - TTS failures shouldn't break the session
+            });
+          } else if (textTranslated && session.ttsSession && !hasTtsEnabledClients) {
+            console.log(`[SessionManager] Skipping TTS synthesis - no clients have TTS enabled`);
+          }
         } catch (error) {
           console.error(`[SessionManager] Failed to create utterance:`, error);
           if (error instanceof Error) {
@@ -810,6 +905,7 @@ class SessionManager extends EventEmitter {
     const session = this.sessions.get(sessionId);
     if (session) {
       session.audienceClients.delete(client);
+      session.audienceTtsEnabled.delete(client); // Clean up TTS preference
       console.log(`[SessionManager] Audience client removed from session ${sessionId} (remaining: ${session.audienceClients.size})`);
     }
   }
@@ -826,6 +922,120 @@ class SessionManager extends EventEmitter {
       if (client.readyState === 1) { // WebSocket.OPEN
         client.send(messageStr);
       }
+    }
+  }
+
+  /**
+   * Broadcast message only to audience clients with TTS enabled (Option A - efficient)
+   */
+  private broadcastToAudienceTtsEnabled(sessionId: string, message: ServerToAudienceMessage): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+
+    const messageStr = JSON.stringify(message);
+    let sentCount = 0;
+    
+    for (const client of session.audienceClients) {
+      if (client.readyState === 1 && session.audienceTtsEnabled.get(client) === true) {
+        client.send(messageStr);
+        sentCount++;
+      }
+    }
+    
+    if (sentCount > 0) {
+      console.log(`[SessionManager] Broadcast TTS message to ${sentCount} clients with TTS enabled`);
+    }
+  }
+
+  /**
+   * Broadcast TTS audio chunk to clients with TTS enabled
+   */
+  private broadcastTtsAudio(sessionId: string, base64Audio: string): void {
+    this.broadcastToAudienceTtsEnabled(sessionId, {
+      type: 'tts_audio',
+      audio: base64Audio,
+    });
+  }
+
+  /**
+   * Set TTS preference for a client
+   */
+  setClientTtsPreference(sessionId: string, client: WebSocket, enabled: boolean): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+
+    session.audienceTtsEnabled.set(client, enabled);
+    console.log(`[SessionManager] Client TTS ${enabled ? 'enabled' : 'disabled'} for session ${sessionId} (total enabled: ${Array.from(session.audienceTtsEnabled.values()).filter(v => v).length})`);
+  }
+
+  /**
+   * Synthesize text to speech (async, non-blocking)
+   * Uses speaker-specific voice if available
+   */
+  private async synthesizeTtsAsync(sessionId: string, text: string, speakerId: string | null): Promise<void> {
+    const session = this.sessions.get(sessionId);
+    if (!session || !this.ttsProvider || !text.trim()) return;
+
+    try {
+      // Determine which language to use for TTS
+      const ttsLanguage = session.dbSession.targetLanguage || session.dbSession.inputLanguage;
+      
+      // Get speaker-specific voice if available
+      let voiceId = config.elevenlabs.defaultVoiceId;
+      let voiceKey = null;
+      
+      if (speakerId && session.speakerVoiceMap.has(speakerId)) {
+        voiceKey = session.speakerVoiceMap.get(speakerId)!;
+        if (config.elevenlabs.voiceMap[voiceKey]) {
+          voiceId = config.elevenlabs.voiceMap[voiceKey];
+          console.log(`[SessionManager] Using speaker-specific voice ${voiceKey} (${voiceId}) for speaker ${speakerId}`);
+        }
+      } else {
+        // Fallback: try language-specific voice
+        if (ttsLanguage && config.elevenlabs.voiceMap[ttsLanguage]) {
+          voiceId = config.elevenlabs.voiceMap[ttsLanguage];
+          console.log(`[SessionManager] Using language-specific voice for ${ttsLanguage}: ${voiceId}`);
+        } else {
+          console.log(`[SessionManager] Using default multilingual voice: ${voiceId}`);
+        }
+      }
+      
+      // Create a temporary TTS session for this synthesis with the correct voice
+      const ttsConfig = {
+        sessionId: `${sessionId}-${speakerId || 'default'}`,
+        language: ttsLanguage,
+        model: config.elevenlabs.model,
+        voiceId,
+      };
+      
+      const tempTtsSession = await this.ttsProvider.createSession(ttsConfig);
+      
+      // Set up event handlers for this synthesis
+      tempTtsSession.on('audio', (audioChunk: Buffer) => {
+        const base64Audio = audioChunk.toString('base64');
+        this.broadcastTtsAudio(sessionId, base64Audio);
+      });
+      
+      tempTtsSession.on('start', () => {
+        this.broadcastToAudienceTtsEnabled(sessionId, { type: 'tts_start' });
+      });
+      
+      tempTtsSession.on('end', () => {
+        this.broadcastToAudienceTtsEnabled(sessionId, { type: 'tts_end' });
+        // Clean up temp session
+        tempTtsSession.close();
+      });
+      
+      tempTtsSession.on('error', (error: Error) => {
+        console.error(`[SessionManager] TTS error for session ${sessionId}:`, error);
+        tempTtsSession.close();
+      });
+      
+      console.log(`[SessionManager] Synthesizing TTS for session ${sessionId} with voice ${voiceKey || 'default'}: "${text.substring(0, 50)}..."`);
+      await tempTtsSession.synthesize(text);
+    } catch (error) {
+      console.error(`[SessionManager] TTS synthesis error for session ${sessionId}:`, error);
+      // Don't throw - TTS failures shouldn't break the session
     }
   }
 
@@ -866,6 +1076,12 @@ class SessionManager extends EventEmitter {
     // Stop STT if running
     if (session.sttSession) {
       await session.sttSession.close();
+    }
+
+    // Stop TTS if running
+    if (session.ttsSession) {
+      await session.ttsSession.close();
+      session.ttsSession = null;
     }
 
     // Notify audience clients

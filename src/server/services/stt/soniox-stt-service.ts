@@ -205,7 +205,6 @@ class SonioxSttSession extends EventEmitter implements SttSession {
   private handleMessage(data: WebSocket.RawData): void {
     try {
       const messageStr = data.toString();
-      console.log(`[Soniox] Received message for session ${this.sessionId}:`, messageStr);
       const response: SonioxResponse = JSON.parse(messageStr);
 
       // Handle errors FIRST - Soniox may send error before closing
@@ -272,10 +271,12 @@ class SonioxSttSession extends EventEmitter implements SttSession {
         }
         this.lastTokenReceiveTime = tokenReceiveTime;
         
-        // Log token summary for debugging
+        // Log token summary only when there are final tokens or translations (reduce noise)
         const finalCount = tokens.filter(t => t.isFinal).length;
         const translationCount = tokens.filter(t => t.translationStatus === 'TRANSLATION').length;
-        console.log(`[Soniox] Session ${this.sessionId} received ${tokens.length} tokens (${finalCount} final, ${translationCount} translations)`);
+        if (finalCount > 0 || translationCount > 0) {
+          console.log(`[Soniox] Session ${this.sessionId} received ${tokens.length} tokens (${finalCount} final, ${translationCount} translations)`);
+        }
         
         this.emit('tokens', tokens);
       }

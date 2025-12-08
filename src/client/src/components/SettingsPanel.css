@@ -96,6 +96,15 @@
   font-size: 1.25rem;
 }
 
+/* Setting hint text */
+.setting-hint {
+  font-size: 0.75rem;
+  color: var(--color-text-muted);
+  margin-top: var(--space-xs);
+  margin-bottom: 0;
+  font-style: italic;
+}
+
 /* Responsive */
 @media (max-width: 768px) {
   .settings-dropdown {
