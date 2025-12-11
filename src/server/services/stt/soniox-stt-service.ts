@@ -132,6 +132,7 @@ class SonioxSttSession extends EventEmitter implements SttSession {
         if (code !== 1000 && code !== 1001) {
           // Not a normal closure - log as error
           console.error(`[Soniox] Unexpected close code ${code} for session ${this.sessionId}. Reason: ${reasonStr}`);
+          console.error(`[Soniox] Debug: configSent=${this.configSent}`);
         }
         this._isConnected = false;
         this.emit('end');
@@ -205,6 +206,8 @@ class SonioxSttSession extends EventEmitter implements SttSession {
   private handleMessage(data: WebSocket.RawData): void {
     try {
       const messageStr = data.toString();
+      // Debug raw payload (first 500 chars) to diagnose unexpected closes
+      console.debug(`[Soniox][debug] Raw message for session ${this.sessionId}: ${messageStr.slice(0, 500)}`);
       const response: SonioxResponse = JSON.parse(messageStr);
 
       // Handle errors FIRST - Soniox may send error before closing

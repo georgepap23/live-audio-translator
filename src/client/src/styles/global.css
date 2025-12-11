@@ -1,40 +1,42 @@
 /* ============================================
+
    Live Audio Translation - Global Styles
-   Modern Teal Theme (Panelyst-inspired)
+
    ============================================ */
 
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap');
 
 :root {
-  /* Color palette - Modern teal/turquoise theme */
-  --color-bg-primary: hsl(222.2, 84%, 4.9%);      /* Very dark blue-black */
-  --color-bg-secondary: hsl(217.2, 32.6%, 17.5%); /* Dark slate */
-  --color-bg-tertiary: hsl(217.2, 32.6%, 17.5%);  /* Dark slate */
-  --color-bg-elevated: hsl(217.2, 32.6%, 20%);    /* Slightly lighter slate */
+  /* Color palette - Deep Navy & Electric Blue theme */
+  --color-bg-primary: #0a1f44;            /* primary/background */
+  --color-bg-secondary: #1a3355;          /* backgroundSecondary/card */
+  --color-bg-tertiary: #1a3355;           /* tertiary/highlight */
+  --color-bg-elevated: #1a3355;           /* elevated surfaces */
   
-  --color-text-primary: hsl(210, 40%, 98%);       /* Off-white */
-  --color-text-secondary: hsl(215, 20.2%, 65.1%); /* Muted gray */
-  --color-text-muted: hsl(215, 16.3%, 46.9%);     /* Darker muted gray */
+  --color-text-primary: #ffffff;          /* text */
+  --color-text-secondary: #b0c4de;        /* textSecondary */
+  --color-text-muted: #8a9bb2;            /* textTertiary */
   
-  --color-accent-primary: hsl(174, 77%, 42%);     /* Teal/turquoise */
-  --color-accent-secondary: hsl(174, 77%, 52%);   /* Lighter teal */
-  --color-accent-success: #10b981;                /* Green */
-  --color-accent-warning: #f59e0b;                /* Amber */
-  --color-accent-error: #ef4444;                  /* Red */
+  --color-accent-primary: #376996;        /* secondary/accent */
+  --color-accent-secondary: #5dade2;      /* citation badge / lighter accent */
+  --color-accent-success: #27ae60;        /* success */
+  --color-accent-warning: #f39c12;        /* warning */
+  --color-accent-error: #e74c3c;          /* error */
+  --color-border: #376996;                /* border / badge outline */
   
   /* Speaker colors */
-  --color-speaker-1: #3b82f6;
-  --color-speaker-2: #10b981;
-  --color-speaker-3: #f59e0b;
-  --color-speaker-4: #ef4444;
-  --color-speaker-5: #8b5cf6;
-  --color-speaker-6: #ec4899;
-  --color-speaker-7: #06b6d4;
-  --color-speaker-8: #f97316;
+  --color-speaker-1: #376996;
+  --color-speaker-2: #27ae60;
+  --color-speaker-3: #f39c12;
+  --color-speaker-4: #e74c3c;
+  --color-speaker-5: #5dade2;
+  --color-speaker-6: #b0c4de;
+  --color-speaker-7: #8a9bb2;
+  --color-speaker-8: #1a3355;
   
   /* Typography */
-  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  --font-mono: 'Fira Code', 'SF Mono', Consolas, monospace;
+  --font-sans: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'IBM Plex Mono', 'Fira Code', Consolas, monospace;
   
   /* Spacing */
   --space-xs: 0.25rem;
@@ -44,31 +46,15 @@
   --space-xl: 2rem;
   --space-2xl: 3rem;
   
-  /* Border radius - Panelyst style */
+  /* Border radius */
   --radius-sm: 0.375rem;
   --radius-md: 0.5rem;
   --radius-lg: 0.75rem;
   --radius-xl: 1rem;
-  --radius-2xl: 1.5rem;
   
   /* Transitions */
   --transition-fast: 150ms ease;
   --transition-normal: 250ms ease;
-  --transition-slow: 350ms ease;
-}
-
-/* Light mode support */
-@media (prefers-color-scheme: light) {
-  :root {
-    --color-bg-primary: hsl(0, 0%, 100%);          /* White */
-    --color-bg-secondary: hsl(210, 40%, 96.1%);    /* Light gray */
-    --color-bg-tertiary: hsl(210, 40%, 96.1%);     /* Light gray */
-    --color-bg-elevated: hsl(0, 0%, 100%);         /* White */
-    
-    --color-text-primary: hsl(222.2, 84%, 4.9%);   /* Dark blue-black */
-    --color-text-secondary: hsl(222.2, 47.4%, 11.2%); /* Dark gray */
-    --color-text-muted: hsl(215.4, 16.3%, 46.9%);  /* Medium gray */
-  }
 }
 
 /* Reset */
@@ -280,7 +266,7 @@ code {
 }
 
 .btn-danger:hover {
-  background: #dc2626;
+  background: #c0392b;
 }
 
 .btn-large {
@@ -306,7 +292,7 @@ code {
 }
 
 .status-indicator.connected {
-  background: rgba(16, 185, 129, 0.1);
+  background: rgba(39, 174, 96, 0.12);
   color: var(--color-accent-success);
 }
 
@@ -316,7 +302,7 @@ code {
 }
 
 .status-indicator.disconnected {
-  background: rgba(239, 68, 68, 0.1);
+  background: rgba(231, 76, 60, 0.12);
   color: var(--color-accent-error);
 }
 
@@ -325,7 +311,7 @@ code {
 }
 
 .status-indicator.connecting {
-  background: rgba(245, 158, 11, 0.1);
+  background: rgba(243, 156, 18, 0.14);
   color: var(--color-accent-warning);
 }
 
@@ -403,7 +389,7 @@ code {
   font-family: var(--font-sans);
   font-size: 1rem;
   cursor: pointer;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23a0a0b0' stroke-width='2'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23b0c4de' stroke-width='2'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
   background-position: right var(--space-sm) center;
   padding-right: 2.5rem;

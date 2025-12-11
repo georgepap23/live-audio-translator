@@ -89,6 +89,9 @@ interface ActiveSession {
   ttsQueue: Array<{ text: string; speakerId: string | null }>;
   ttsProcessing: boolean; // Flag to track if TTS is currently processing
   currentTtsSession: TtsSession | null; // Track current TTS session for cancellation
+  // STT reconnect tracking
+  lastAudioFormat?: string;
+  sttReconnectAttempts?: number;
 }
 
 /**
@@ -238,6 +241,8 @@ class SessionManager extends EventEmitter {
     }
 
     session.panelClient = panelClient;
+    session.lastAudioFormat = audioFormat;
+    session.sttReconnectAttempts = 0;
 
     // Build STT session configuration
     // Use the audio format provided by the client (webm_opus for browser, pcm_s16le for raw PCM)
@@ -264,6 +269,32 @@ class SessionManager extends EventEmitter {
       session.sttSession.on('end', () => {
         console.log(`[SessionManager] STT connection ended for session ${sessionId}`);
         session.sttSession = null;
+
+        // Minimal auto-retry: try once to repair the STT connection if panel is still connected
+        const attempts = session.sttReconnectAttempts ?? 0;
+        if (session.panelClient && session.lastAudioFormat && attempts < 1) {
+          session.sttReconnectAttempts = attempts + 1;
+          console.log(`[SessionManager] Attempting STT reconnect #${session.sttReconnectAttempts} for session ${sessionId}`);
+          setTimeout(() => {
+            this.startStreaming(sessionId, session.panelClient as WebSocket, session.lastAudioFormat as string)
+              .catch((err) => {
+                console.error(`[SessionManager] STT reconnect failed for session ${sessionId}:`, err);
+                try {
+                  session.panelClient?.send(JSON.stringify({ type: 'streaming_stopped', reason: 'stt_reconnect_failed' }));
+                } catch (e) {
+                  // ignore
+                }
+              });
+          }, 300);
+          return;
+        }
+
+        // Notify panel to stop sending audio
+        try {
+          session.panelClient?.send(JSON.stringify({ type: 'streaming_stopped', reason: 'stt_disconnected' }));
+        } catch (e) {
+          // ignore
+        }
       });
 
       // Initialize TTS session if provider is available
