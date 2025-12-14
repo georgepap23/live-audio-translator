@@ -26,6 +26,10 @@ import type {
 } from '../../shared/types.js';
 import type { TtsOutputFormat } from '../services/tts/tts-provider.js';
 import { metricsCollector, MetricStages } from '../metrics/metrics-collector.js';
+import { SequenceManager } from '../utils/sequence-manager.js';
+import { OrderedQueue } from '../utils/ordered-queue.js';
+import { AUDIO_QUEUE_CONFIG, TOKEN_QUEUE_CONFIG, TTS_QUEUE_CONFIG } from '../utils/queue-config.js';
+import { WorkerPool } from '../workers/worker-pool.js';
 
 /**
  * Dialogue turn - a single "card" in the conversation
@@ -105,17 +109,7 @@ interface SessionManagerEvents {
   'error': (sessionId: string, error: Error) => void;
 }
 
-// Speaker colors for UI display
-const SPEAKER_COLORS = [
-  '#3B82F6', // Blue
-  '#10B981', // Green
-  '#F59E0B', // Amber
-  '#EF4444', // Red
-  '#8B5CF6', // Purple
-  '#EC4899', // Pink
-  '#06B6D4', // Cyan
-  '#F97316', // Orange
-];
+// Speaker colors moved to worker files
 
 /**
  * Session Manager singleton
@@ -124,6 +118,13 @@ class SessionManager extends EventEmitter {
   private sessions: Map<string, ActiveSession> = new Map();
   private sttProvider = getSttProvider();
   private ttsProvider = getTtsProvider();
+  
+  // Queue infrastructure
+  private sequenceManager = new SequenceManager();
+  private audioQueues: Map<string, OrderedQueue<Buffer>> = new Map();
+  private tokenQueues: Map<string, OrderedQueue<SttToken[]>> = new Map();
+  private ttsQueues: Map<string, OrderedQueue<Buffer>> = new Map();
+  private workerPool = new WorkerPool();
 
   constructor() {
     super();
@@ -429,223 +430,231 @@ class SessionManager extends EventEmitter {
       return;
     }
 
-    session.sttSession.sendAudio(audioChunk);
+    // Skip empty audio chunks - don't assign sequence numbers to them
+    if (!audioChunk || audioChunk.length === 0) {
+      return;
+    }
+
+    // Get or create audio queue for this session
+    let queue = this.audioQueues.get(sessionId);
+    if (!queue) {
+      queue = new OrderedQueue(sessionId, this.sequenceManager, AUDIO_QUEUE_CONFIG, 'audio');
+      
+      // Set up queue event handler
+      queue.on('item', (item) => {
+        const currentSession = this.sessions.get(sessionId);
+        if (currentSession?.sttSession) {
+          currentSession.sttSession.sendAudio(item.data);
+        }
+      });
+      
+      // Handle backpressure
+      queue.on('backpressure', (queueSize) => {
+        console.warn(
+          `[SessionManager] Audio queue backpressure for session ${sessionId}: ` +
+          `${queueSize} items`
+        );
+      });
+      
+      // Handle errors
+      queue.on('error', (error) => {
+        console.error(
+          `[SessionManager] Audio queue error for session ${sessionId}:`,
+          error
+        );
+      });
+      
+      this.audioQueues.set(sessionId, queue);
+    }
+
+    // Enqueue audio chunk (non-blocking)
+    queue.enqueue(audioChunk).catch((error) => {
+      console.error(
+        `[SessionManager] Failed to enqueue audio for session ${sessionId}:`,
+        error
+      );
+    });
   }
 
   /**
    * Handle tokens from STT provider
    * 
-   * CRITICAL PATH OPTIMIZATION:
-   * 1. Process speaker info in-memory (synchronous, needed for broadcast)
-   * 2. Update in-memory token buffers (synchronous)
-   * 3. Broadcast to audience FIRST (critical path - lowest latency)
+   * CRITICAL PATH OPTIMIZATION WITH QUEUES:
+   * 1. Enqueue tokens for ordered processing
+   * 2. Process tokens via worker thread (CPU-intensive)
+   * 3. Update session state and broadcast (critical path)
    * 4. Defer all database operations to async (fire-and-forget)
    */
   private handleTokens(sessionId: string, tokens: SttToken[]): void {
     const session = this.sessions.get(sessionId);
     if (!session) return;
 
+    // Skip empty token batches - don't assign sequence numbers to them
+    // This prevents sequence gaps from Soniox heartbeat/timing messages
+    if (!tokens || tokens.length === 0) {
+      return;
+    }
+
+    // Get or create token queue for this session
+    let queue = this.tokenQueues.get(sessionId);
+    if (!queue) {
+      queue = new OrderedQueue(sessionId, this.sequenceManager, TOKEN_QUEUE_CONFIG, 'token');
+      
+      // Set up queue event handler
+      queue.on('item', async (item) => {
+        await this.processTokensWithWorker(sessionId, item.data, item.sequence);
+      });
+      
+      // Handle backpressure
+      queue.on('backpressure', (queueSize) => {
+        console.warn(
+          `[SessionManager] Token queue backpressure for session ${sessionId}: ` +
+          `${queueSize} items`
+        );
+      });
+      
+      // Handle errors
+      queue.on('error', (error) => {
+        console.error(
+          `[SessionManager] Token queue error for session ${sessionId}:`,
+          error
+        );
+      });
+      
+      this.tokenQueues.set(sessionId, queue);
+    }
+
+    // Enqueue tokens (non-blocking)
+    queue.enqueue(tokens).catch((error) => {
+      console.error(
+        `[SessionManager] Failed to enqueue tokens for session ${sessionId}:`,
+        error
+      );
+    });
+  }
+
+  /**
+   * Process tokens using worker thread
+   */
+  private async processTokensWithWorker(
+    sessionId: string,
+    tokens: SttToken[],
+    _sequence: number // Prefixed with _ to indicate intentionally unused
+  ): Promise<void> {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+
     // METRICS: Start timing backend processing
     const backendStartTime = performance.now();
 
-    // ========================================================================
-    // STEP 1: Process speaker information IN-MEMORY (synchronous)
-    // This is needed for broadcast but we defer DB write
-    // ========================================================================
-    const newSpeakers: Array<{ sonioxLabel: string; displayName: string; color: string }> = [];
-    
-    for (const token of tokens) {
-      if (token.speaker && !session.speakers.has(token.speaker)) {
-        const speakerIndex = session.speakers.size;
-        const speakerNumber = parseInt(token.speaker) || (speakerIndex + 1);
-        const speaker = {
-          id: token.speaker, // Temporary ID, will be updated by async DB write
-          displayName: `Speaker ${speakerNumber}`,
-          color: SPEAKER_COLORS[speakerIndex % SPEAKER_COLORS.length],
-        };
-        session.speakers.set(token.speaker, speaker);
-        newSpeakers.push({
-          sonioxLabel: token.speaker,
-          displayName: speaker.displayName,
-          color: speaker.color,
-        });
-        
-        // Assign voice to speaker based on target language and speaker number
-        const ttsLanguage = session.dbSession.targetLanguage || session.dbSession.inputLanguage;
-        if (ttsLanguage && !session.speakerVoiceMap.has(token.speaker)) {
-          // Build voice key: language + speaker number (e.g., 'el_1', 'el_2', 'el_3', 'el_4')
-          const voiceKey = `${ttsLanguage}_${speakerNumber}`;
-          
-          // Check if this voice key exists in the voice map
-          if (config.elevenlabs.voiceMap[voiceKey]) {
-            session.speakerVoiceMap.set(token.speaker, voiceKey);
-            console.log(`[SessionManager] Assigned voice ${voiceKey} to speaker ${token.speaker} (Speaker ${speakerNumber})`);
-          } else {
-            // Fallback: cycle through available voices for this language
-            const languageVoices = Object.keys(config.elevenlabs.voiceMap).filter(k => k.startsWith(`${ttsLanguage}_`));
-            if (languageVoices.length > 0) {
-              const fallbackVoiceKey = languageVoices[(speakerNumber - 1) % languageVoices.length];
-              session.speakerVoiceMap.set(token.speaker, fallbackVoiceKey);
-              console.log(`[SessionManager] Assigned voice ${fallbackVoiceKey} to speaker ${token.speaker} (cycling through ${languageVoices.length} available voices)`);
-            } else {
-              console.log(`[SessionManager] No language-specific voices found for ${ttsLanguage}, will use default`);
+    try {
+      // ========================================================================
+      // STEP 1: Process tokens AND update dialogue buffer via worker thread (CPU-intensive)
+      // Combined operation reduces worker round-trips from 2 to 1
+      // ========================================================================
+      const processed = await this.workerPool.execute('token-and-dialogue', {
+        tokens,
+        sessionId,
+        speakers: session.speakers,
+        currentBuffer: session.dialogueBuffer,
+        lastSpeakerId: session.lastSpeakerId,
+      });
+
+      // ========================================================================
+      // STEP 2: Update session state with processed results
+      // ========================================================================
+      this.updateSessionWithProcessedTokens(sessionId, processed);
+      
+      // Update dialogue buffer from combined result
+      session.dialogueBuffer = processed.dialogueBuffer;
+      session.lastSpeakerId = processed.lastSpeakerId;
+
+      // Update voice mapping for new speakers (main thread only)
+      const ttsLanguage = session.dbSession.targetLanguage || session.dbSession.inputLanguage;
+      if (ttsLanguage) {
+        for (const newSpeaker of processed.newSpeakers) {
+          const speakerNumber = parseInt(newSpeaker.sonioxLabel) || session.speakers.size;
+          if (!session.speakerVoiceMap.has(newSpeaker.sonioxLabel)) {
+            const voiceKey = `${ttsLanguage}_${speakerNumber}`;
+            if (config.elevenlabs.voiceMap[voiceKey]) {
+              session.speakerVoiceMap.set(newSpeaker.sonioxLabel, voiceKey);
+              console.log(`[SessionManager] Assigned voice ${voiceKey} to speaker ${newSpeaker.sonioxLabel}`);
             }
           }
         }
       }
+
+      // Check for <end> token and prepare utterance finalization
+      session.utteranceBuffer.push(...processed.tokensForBuffer);
+      const utteranceTokensToFinalize = processed.hasEndToken && session.utteranceBuffer.length > 0
+        ? [...session.utteranceBuffer]
+        : null;
+      
+      if (processed.hasEndToken) {
+        session.utteranceBuffer = []; // Clear buffer immediately
+      }
+
+      // ========================================================================
+      // STEP 3: BROADCAST TO AUDIENCE (critical path - lowest latency)
+      // ========================================================================
+      this.broadcastToAudience(sessionId, {
+        type: 'tokens',
+        tokens,
+      });
+
+      // METRICS: Record backend processing time (includes broadcast)
+      const backendEndTime = performance.now();
+      metricsCollector.recordMeasurement(
+        sessionId, 
+        MetricStages.BACKEND_PROCESSING, 
+        backendEndTime - backendStartTime
+      );
+
+      // Emit event (for debugging/logging)
+      this.emit('tokens', sessionId, tokens);
+
+      // ========================================================================
+      // STEP 4: DEFER DATABASE OPERATIONS (async, fire-and-forget)
+      // ========================================================================
+      this.persistTokensAsync(
+        sessionId,
+        processed.finalTokens,
+        processed.newSpeakers,
+        utteranceTokensToFinalize
+      );
+    } catch (error) {
+      console.error(
+        `[SessionManager] Error processing tokens for session ${sessionId}:`,
+        error
+      );
+    }
+  }
+
+  /**
+   * Update session state with processed token results
+   */
+  private updateSessionWithProcessedTokens(sessionId: string, processed: any): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+
+    // Update speakers
+    for (const [speakerId, speakerInfo] of processed.speakers.entries()) {
+      if (!session.speakers.has(speakerId)) {
+        session.speakers.set(speakerId, speakerInfo);
+      }
     }
 
-    // ========================================================================
-    // STEP 2: Update in-memory token buffers (synchronous)
-    // ========================================================================
-    const finalTokens = tokens.filter(t => t.isFinal);
-    const pendingTokens = tokens.filter(t => !t.isFinal);
-
-    session.finalTokens.push(...finalTokens);
-    session.pendingTokens = pendingTokens;
-
-    // Check for <end> token and prepare utterance finalization
-    const hasEndToken = finalTokens.some(t => t.text === '<end>');
-    const tokensForBuffer = finalTokens.filter(t => t.text !== '<end>');
-    session.utteranceBuffer.push(...tokensForBuffer);
-    
-    // Capture buffer for async finalization before clearing
-    const utteranceTokensToFinalize = hasEndToken && session.utteranceBuffer.length > 0
-      ? [...session.utteranceBuffer]
-      : null;
-    
-    if (hasEndToken) {
-      session.utteranceBuffer = []; // Clear buffer immediately
-    }
-
-    // ========================================================================
-    // STEP 2.5: Update dialogue buffer (for new/refreshing clients)
-    // ========================================================================
-    this.updateDialogueBuffer(session, finalTokens);
-
-    // ========================================================================
-    // STEP 3: BROADCAST TO AUDIENCE FIRST (critical path - lowest latency)
-    // ========================================================================
-    this.broadcastToAudience(sessionId, {
-      type: 'tokens',
-      tokens,
-    });
-
-    // METRICS: Record backend processing time (includes broadcast)
-    const backendEndTime = performance.now();
-    metricsCollector.recordMeasurement(
-      sessionId, 
-      MetricStages.BACKEND_PROCESSING, 
-      backendEndTime - backendStartTime
-    );
-
-    // Emit event (for debugging/logging)
-    this.emit('tokens', sessionId, tokens);
-
-    // ========================================================================
-    // STEP 4: DEFER DATABASE OPERATIONS (async, fire-and-forget)
-    // These run in the background and don't block the critical path
-    // ========================================================================
-    this.persistTokensAsync(sessionId, finalTokens, newSpeakers, utteranceTokensToFinalize);
+    // Update token buffers
+    session.finalTokens.push(...processed.finalTokens);
+    session.pendingTokens = processed.pendingTokens;
   }
 
   /**
    * Update the in-memory dialogue buffer with new tokens
-   * This maintains conversation turns for new/refreshing clients
+   * NOTE: This is now handled by the dialogue-buffer worker
+   * This method has been removed and replaced with worker-based processing
    */
-  private updateDialogueBuffer(session: ActiveSession, finalTokens: SttToken[]): void {
-    if (finalTokens.length === 0) return;
-
-    // Group tokens by speaker and translation status
-    const speakerGroups = new Map<string, { original: string[]; translated: string[] }>();
-    
-    for (const token of finalTokens) {
-      if (token.text === '<end>') continue;
-      
-      const speakerId = token.speaker || 'unknown';
-      if (speakerId === 'unknown') continue;
-      
-      if (!speakerGroups.has(speakerId)) {
-        speakerGroups.set(speakerId, { original: [], translated: [] });
-      }
-      
-      const group = speakerGroups.get(speakerId)!;
-      if (token.translationStatus === 'TRANSLATION') {
-        group.translated.push(token.text);
-      } else {
-        group.original.push(token.text);
-      }
-    }
-
-    // Process each speaker's tokens
-    for (const [speakerId, group] of speakerGroups) {
-      const originalText = group.original.join('').trim();
-      const translatedText = group.translated.join('').trim();
-      
-      if (!originalText && !translatedText) continue;
-
-      // Get speaker info
-      const speakerInfo = session.speakers.get(speakerId);
-      const speakerLabel = speakerInfo?.displayName || `Speaker ${parseInt(speakerId) || 1}`;
-      const speakerColor = speakerInfo?.color || SPEAKER_COLORS[0];
-
-      const lastTurn = session.dialogueBuffer[session.dialogueBuffer.length - 1];
-      const messageId = `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-
-      // Case 1: Only translation - update last message of same speaker
-      if (!originalText && translatedText && lastTurn && lastTurn.speakerId === speakerId) {
-        const lastMsg = lastTurn.messages[lastTurn.messages.length - 1];
-        if (lastMsg && !lastMsg.translatedText) {
-          lastMsg.translatedText = translatedText;
-          continue;
-        }
-      }
-
-      // Case 2: Same speaker as last turn - append to that turn
-      if (lastTurn && lastTurn.speakerId === speakerId && originalText) {
-        const lastMsg = lastTurn.messages[lastTurn.messages.length - 1];
-        
-        // Skip duplicate
-        if (lastMsg && lastMsg.originalText === originalText) {
-          if (translatedText && !lastMsg.translatedText) {
-            lastMsg.translatedText = translatedText;
-          }
-          continue;
-        }
-        
-        // Append new message to existing turn
-        lastTurn.messages.push({
-          id: messageId,
-          originalText,
-          translatedText,
-          timestamp: Date.now(),
-        });
-      }
-      // Case 3: Different speaker (or no turns) - create NEW turn
-      else if (originalText) {
-        const turnId = `turn-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-        session.dialogueBuffer.push({
-          id: turnId,
-          speakerId,
-          speakerLabel,
-          speakerColor,
-          messages: [{
-            id: messageId,
-            originalText,
-            translatedText,
-            timestamp: Date.now(),
-          }],
-        });
-        session.lastSpeakerId = speakerId;
-      }
-    }
-
-    // Limit buffer size (keep last ~100 turns to prevent memory bloat)
-    const MAX_DIALOGUE_TURNS = 100;
-    if (session.dialogueBuffer.length > MAX_DIALOGUE_TURNS) {
-      session.dialogueBuffer = session.dialogueBuffer.slice(-MAX_DIALOGUE_TURNS);
-    }
-  }
+  // private updateDialogueBuffer() method removed - now handled by dialogue-buffer worker
 
   /**
    * Persist tokens to database asynchronously (fire-and-forget)
@@ -1168,8 +1177,48 @@ class SessionManager extends EventEmitter {
           
           // Set up event handlers for this synthesis
           tempTtsSession.on('audio', (audioChunk: Buffer) => {
-            const base64Audio = audioChunk.toString('base64');
-            this.broadcastTtsAudio(sessionId, base64Audio, simplifiedFormat);
+            // Skip empty TTS audio chunks - don't assign sequence numbers to them
+            if (!audioChunk || audioChunk.length === 0) {
+              return;
+            }
+
+            // Get or create TTS queue for this session
+            let ttsQueue = this.ttsQueues.get(sessionId);
+            if (!ttsQueue) {
+              ttsQueue = new OrderedQueue(sessionId, this.sequenceManager, TTS_QUEUE_CONFIG, 'tts');
+              
+              // Set up queue event handler
+              ttsQueue.on('item', (item) => {
+                const base64Audio = item.data.toString('base64');
+                this.broadcastTtsAudio(sessionId, base64Audio, simplifiedFormat);
+              });
+              
+              // Handle backpressure
+              ttsQueue.on('backpressure', (queueSize) => {
+                console.warn(
+                  `[SessionManager] TTS queue backpressure for session ${sessionId}: ` +
+                  `${queueSize} items`
+                );
+              });
+              
+              // Handle errors
+              ttsQueue.on('error', (error) => {
+                console.error(
+                  `[SessionManager] TTS queue error for session ${sessionId}:`,
+                  error
+                );
+              });
+              
+              this.ttsQueues.set(sessionId, ttsQueue);
+            }
+            
+            // Enqueue TTS audio chunk (non-blocking)
+            ttsQueue.enqueue(audioChunk).catch((error) => {
+              console.error(
+                `[SessionManager] Failed to enqueue TTS audio for session ${sessionId}:`,
+                error
+              );
+            });
           });
           
           tempTtsSession.on('start', () => {
@@ -1224,6 +1273,22 @@ class SessionManager extends EventEmitter {
     }
 
     session.panelClient = null;
+    
+    // Clean up queues
+    const audioQueue = this.audioQueues.get(sessionId);
+    if (audioQueue) {
+      await audioQueue.clear();
+    }
+    
+    const tokenQueue = this.tokenQueues.get(sessionId);
+    if (tokenQueue) {
+      await tokenQueue.clear();
+    }
+    
+    const ttsQueue = this.ttsQueues.get(sessionId);
+    if (ttsQueue) {
+      await ttsQueue.clear();
+    }
 
     await prisma.session.update({
       where: { id: sessionId },
@@ -1252,6 +1317,25 @@ class SessionManager extends EventEmitter {
     if (session.ttsSession) {
       await session.ttsSession.close();
       session.ttsSession = null;
+    }
+    
+    // Clean up and destroy queues
+    const audioQueue = this.audioQueues.get(sessionId);
+    if (audioQueue) {
+      audioQueue.destroy();
+      this.audioQueues.delete(sessionId);
+    }
+    
+    const tokenQueue = this.tokenQueues.get(sessionId);
+    if (tokenQueue) {
+      tokenQueue.destroy();
+      this.tokenQueues.delete(sessionId);
+    }
+    
+    const ttsQueue = this.ttsQueues.get(sessionId);
+    if (ttsQueue) {
+      ttsQueue.destroy();
+      this.ttsQueues.delete(sessionId);
     }
 
     // Notify audience clients
