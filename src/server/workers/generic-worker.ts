@@ -8,7 +8,6 @@ import type { WorkerTask, WorkerResult } from './types.js';
 
 // Import task processors
 import { createDeepLBatch } from './deepl-batching-worker.js';
-import { mergeTranslation } from './translation-merge-worker.js';
 import { processTokensAndDialogue } from './token-and-dialogue-processor-worker.js';
 
 if (!parentPort) {
@@ -36,10 +35,6 @@ parentPort.on('message', async (message) => {
           
         case 'deepl-batching':
           result = await createDeepLBatch(task.data);
-          break;
-          
-        case 'translation-merge':
-          result = await mergeTranslation(task.data);
           break;
           
         default:

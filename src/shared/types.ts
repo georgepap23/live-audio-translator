@@ -18,7 +18,8 @@ export interface SessionConfig {
   targetLanguage?: string;
   languageA?: string;
   languageB?: string;
-  contextTerms?: string[];
+  contextTerms?: string[]; // Soniox: Special vocabulary for speech recognition
+  sessionContext?: string; // DeepL: Conversation topic/context for translation
 }
 
 export interface Session {
@@ -32,6 +33,7 @@ export interface Session {
   languageA?: string | null;
   languageB?: string | null;
   contextTerms: string[];
+  sessionContext?: string; // DeepL: Conversation topic/context for translation
 }
 
 // ============================================================================
@@ -144,7 +146,8 @@ export interface CreateSessionRequest {
   targetLanguage?: string;
   languageA?: string;
   languageB?: string;
-  contextTerms?: string[];
+  contextTerms?: string[]; // Soniox: Special vocabulary for speech recognition
+  sessionContext?: string; // DeepL: Conversation topic/context for translation
   ttsConfig?: {
     speed?: number;
     stability?: number;
@@ -177,9 +180,10 @@ export interface SttSessionConfig {
   numChannels: number;
   languageHints: string[];
   context?: string[];
-  enableSpeakerDiarization: boolean;
-  enableLanguageIdentification: boolean;
-  enableEndpointDetection: boolean;
+  enableSpeakerDiarization?: boolean;
+  enableLanguageIdentification?: boolean;
+  enableEndpointDetection?: boolean;
+  trailing_silence_ms?: number;
   translation?: {
     type: 'one_way' | 'two_way';
     targetLanguage?: string;

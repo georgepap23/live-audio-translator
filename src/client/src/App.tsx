@@ -9,6 +9,7 @@ interface SessionConfig {
   inputLanguage: string;
   targetLanguage: string;
   contextTerms: string;
+  sessionContext: string; // DeepL translation context
   ttsSpeed: number;
   ttsStability: number;
   ttsSimilarityBoost: number;
@@ -32,6 +33,7 @@ export function App() {
     inputLanguage: 'en',
     targetLanguage: 'el',
     contextTerms: '',
+    sessionContext: '',
     ttsSpeed: 1.0,
     ttsStability: 0.5,
     ttsSimilarityBoost: 0.75,
@@ -180,6 +182,7 @@ export function App() {
           translationType: 'ONE_WAY',
           targetLanguage: config.targetLanguage,
           contextTerms: config.contextTerms.split(',').map(t => t.trim()).filter(Boolean),
+          sessionContext: config.sessionContext.trim() || undefined,
           ttsConfig: {
             speed: config.ttsSpeed,
             stability: config.ttsStability,
@@ -365,67 +368,84 @@ export function App() {
               </div>
 
               {/* Optional Fields */}
-              <details className="optional-section">
+              <details className="optional-section" open>
                 <summary>🎯 Optional: Context & Vocabulary</summary>
-                <div className="form-group">
-                  <label htmlFor="contextTerms">Special Terms & Names</label>
-                  <textarea
-                    id="contextTerms"
-                    value={config.contextTerms}
-                    onChange={(e) => handleInputChange('contextTerms', e.target.value)}
-                    placeholder="e.g., OpenAI, ChatGPT, Kubernetes, GraphQL"
-                    rows={3}
-                    disabled={status === 'creating'}
-                  />
-                  <small>Comma-separated list of technical terms, brand names, or unique vocabulary to improve accuracy</small>
+                <div className="optional-section-content">
+                  <div className="form-group">
+                    <label htmlFor="contextTerms">Soniox - Special Terms & Names</label>
+                    <textarea
+                      id="contextTerms"
+                      value={config.contextTerms}
+                      onChange={(e) => handleInputChange('contextTerms', e.target.value)}
+                      placeholder="e.g., OpenAI, ChatGPT, Kubernetes, GraphQL"
+                      rows={3}
+                      disabled={status === 'creating'}
+                    />
+                    <small>Comma-separated list of technical terms, brand names, or unique vocabulary for speech recognition</small>
+                  </div>
+
+                  <div className="form-group">
+                    <label htmlFor="sessionContext">DeepL - Session Context</label>
+                    <textarea
+                      id="sessionContext"
+                      value={config.sessionContext}
+                      onChange={(e) => handleInputChange('sessionContext', e.target.value)}
+                      placeholder="e.g., This is a technical conference about artificial intelligence and machine learning"
+                      rows={3}
+                      disabled={status === 'creating'}
+                    />
+                    <small>Describe the session topic or conversation context to improve translation quality</small>
+                  </div>
                 </div>
               </details>
 
               <details className="optional-section">
                 <summary>🔊 Optional: Voice & Speech Settings</summary>
-                <div className="form-group">
-                  <label htmlFor="ttsSpeed">Speech Speed: {config.ttsSpeed.toFixed(2)}x</label>
-                  <input
-                    id="ttsSpeed"
-                    type="range"
-                    min="0.7"
-                    max="1.2"
-                    step="0.05"
-                    value={config.ttsSpeed}
-                    onChange={(e) => handleInputChange('ttsSpeed', parseFloat(e.target.value))}
-                    disabled={status === 'creating'}
-                  />
-                  <small>How fast the translated voice speaks (1.0 = normal)</small>
-                </div>
+                <div className="optional-section-content">
+                  <div className="form-group">
+                    <label htmlFor="ttsSpeed">Speech Speed: {config.ttsSpeed.toFixed(2)}x</label>
+                    <input
+                      id="ttsSpeed"
+                      type="range"
+                      min="0.7"
+                      max="1.2"
+                      step="0.05"
+                      value={config.ttsSpeed}
+                      onChange={(e) => handleInputChange('ttsSpeed', parseFloat(e.target.value))}
+                      disabled={status === 'creating'}
+                    />
+                    <small>How fast the translated voice speaks (1.0 = normal)</small>
+                  </div>
 
-                <div className="form-group">
-                  <label htmlFor="ttsStability">Voice Stability: {config.ttsStability.toFixed(2)}</label>
-                  <input
-                    id="ttsStability"
-                    type="range"
-                    min="0"
-                    max="1"
-                    step="0.05"
-                    value={config.ttsStability}
-                    onChange={(e) => handleInputChange('ttsStability', parseFloat(e.target.value))}
-                    disabled={status === 'creating'}
-                  />
-                  <small>Lower = more expressive, Higher = more consistent (recommended: 0.5)</small>
-                </div>
+                  <div className="form-group">
+                    <label htmlFor="ttsStability">Voice Stability: {config.ttsStability.toFixed(2)}</label>
+                    <input
+                      id="ttsStability"
+                      type="range"
+                      min="0"
+                      max="1"
+                      step="0.05"
+                      value={config.ttsStability}
+                      onChange={(e) => handleInputChange('ttsStability', parseFloat(e.target.value))}
+                      disabled={status === 'creating'}
+                    />
+                    <small>Lower = more expressive, Higher = more consistent (recommended: 0.5)</small>
+                  </div>
 
-                <div className="form-group">
-                  <label htmlFor="ttsSimilarityBoost">Voice Clarity: {config.ttsSimilarityBoost.toFixed(2)}</label>
-                  <input
-                    id="ttsSimilarityBoost"
-                    type="range"
-                    min="0"
-                    max="1"
-                    step="0.05"
-                    value={config.ttsSimilarityBoost}
-                    onChange={(e) => handleInputChange('ttsSimilarityBoost', parseFloat(e.target.value))}
-                    disabled={status === 'creating'}
-                  />
-                  <small>Higher values make the voice sound more consistent (recommended: 0.75)</small>
+                  <div className="form-group">
+                    <label htmlFor="ttsSimilarityBoost">Voice Clarity: {config.ttsSimilarityBoost.toFixed(2)}</label>
+                    <input
+                      id="ttsSimilarityBoost"
+                      type="range"
+                      min="0"
+                      max="1"
+                      step="0.05"
+                      value={config.ttsSimilarityBoost}
+                      onChange={(e) => handleInputChange('ttsSimilarityBoost', parseFloat(e.target.value))}
+                      disabled={status === 'creating'}
+                    />
+                    <small>Higher values make the voice sound more consistent (recommended: 0.75)</small>
+                  </div>
                 </div>
               </details>
 

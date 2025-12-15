@@ -93,7 +93,7 @@ interface ConversationTurn {
   messages: Message[];
 }
 
-type DisplayMode = 'original' | 'translation' | 'both';
+type DisplayMode = 'original' | 'translation';
 
 // Speaker colors
 const SPEAKER_COLORS = [
@@ -128,7 +128,7 @@ export function AudiencePage() {
   });
 
   // Settings
-  const [displayMode, setDisplayMode] = useState<DisplayMode>('both');
+  const [displayMode, setDisplayMode] = useState<DisplayMode>('original');
   const showOnlyFinal = true;
   const [fontSize, setFontSize] = useState<'small' | 'medium' | 'large'>('medium');
 
@@ -963,32 +963,15 @@ export function AudiencePage() {
                     key={message.id} 
                     className={`message-block ${message.isNew ? 'new-entry' : ''}`}
                   >
-                    {displayMode === 'both' ? (
-                      <div className="message-parallel">
-                        {message.originalText && (
-                          <div className="message-text original">
-                            {message.originalText}
-                          </div>
-                        )}
-                        {message.translatedText && (
-                          <div className="message-text translation">
-                            {message.translatedText}
-                          </div>
-                        )}
+                    {displayMode === 'original' && message.originalText && (
+                      <div className="message-text original">
+                        {message.originalText}
                       </div>
-                    ) : (
-                      <>
-                        {displayMode === 'original' && message.originalText && (
-                          <div className="message-text original">
-                            {message.originalText}
-                          </div>
-                        )}
-                        {displayMode === 'translation' && message.translatedText && (
-                          <div className="message-text translation">
-                            {message.translatedText}
-                          </div>
-                        )}
-                      </>
+                    )}
+                    {displayMode === 'translation' && message.translatedText && (
+                      <div className="message-text translation">
+                        {message.translatedText}
+                      </div>
                     )}
                   </div>
                 ))}
@@ -1012,32 +995,15 @@ export function AudiencePage() {
               </div>
               <div className="speaker-messages">
                 <div className="message-block pending">
-                  {displayMode === 'both' ? (
-                    <div className="message-parallel">
-                      {pendingText.original && (
-                        <div className="message-text original pending">
-                          {pendingText.original}
-                        </div>
-                      )}
-                      {pendingText.translated && (
-                        <div className="message-text translation pending">
-                          {pendingText.translated}
-                        </div>
-                      )}
+                  {displayMode === 'original' && pendingText.original && (
+                    <div className="message-text original pending">
+                      {pendingText.original}
                     </div>
-                  ) : (
-                    <>
-                      {displayMode === 'original' && pendingText.original && (
-                        <div className="message-text original pending">
-                          {pendingText.original}
-                        </div>
-                      )}
-                      {displayMode === 'translation' && pendingText.translated && (
-                        <div className="message-text translation pending">
-                          {pendingText.translated}
-                        </div>
-                      )}
-                    </>
+                  )}
+                  {displayMode === 'translation' && pendingText.translated && (
+                    <div className="message-text translation pending">
+                      {pendingText.translated}
+                    </div>
                   )}
                 </div>
               </div>

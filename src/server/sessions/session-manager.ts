@@ -30,6 +30,8 @@ import { SequenceManager } from '../utils/sequence-manager.js';
 import { OrderedQueue } from '../utils/ordered-queue.js';
 import { AUDIO_QUEUE_CONFIG, TOKEN_QUEUE_CONFIG, TTS_QUEUE_CONFIG } from '../utils/queue-config.js';
 import { WorkerPool } from '../workers/worker-pool.js';
+import { ContextWindowBuffer } from '../utils/context-window-buffer.js';
+import type { DeepLTranslationJob } from '../workers/deepl-batching-worker.js';
 
 /**
  * Dialogue turn - a single "card" in the conversation
@@ -62,6 +64,7 @@ interface ActiveSession {
     languageA: string | null;
     languageB: string | null;
     contextTerms: unknown;
+    sessionContext: string | null;
     status: string;
     createdAt: Date;
   };
@@ -96,6 +99,11 @@ interface ActiveSession {
   // STT reconnect tracking
   lastAudioFormat?: string;
   sttReconnectAttempts?: number;
+  
+  // DeepL translation support (when translationEngine === 'deepl')
+  contextWindowBuffer?: ContextWindowBuffer; // Global context window (previous 20 final ORIGINAL tokens)
+  deeplQueue?: Array<DeepLTranslationJob>; // Queue for DeepL translation jobs
+  deeplProcessing?: boolean; // Flag to track if DeepL is currently processing
 }
 
 /**
@@ -154,6 +162,7 @@ class SessionManager extends EventEmitter {
         languageA: sessionConfig.languageA,
         languageB: sessionConfig.languageB,
         contextTerms: sessionConfig.contextTerms || [],
+        sessionContext: sessionConfig.sessionContext || null,
         config: {
           model: config.soniox.model,
           audioFormat: 'pcm_s16le',
@@ -184,6 +193,10 @@ class SessionManager extends EventEmitter {
       ttsQueue: [], // Queue for sequential TTS processing
       ttsProcessing: false, // Flag to track if TTS is currently processing
       currentTtsSession: null, // Track current TTS session
+      // DeepL translation support (initialize if using DeepL)
+      contextWindowBuffer: config.translationEngine === 'deepl' ? new ContextWindowBuffer(5) : undefined,
+      deeplQueue: config.translationEngine === 'deepl' ? [] : undefined,
+      deeplProcessing: config.translationEngine === 'deepl' ? false : undefined,
     };
 
     this.sessions.set(dbSession.id, activeSession);
@@ -386,6 +399,9 @@ class SessionManager extends EventEmitter {
    * @param audioFormat - Audio format: 'pcm_s16le' for raw PCM (required by Soniox real-time API)
    */
   private buildSttConfig(session: ActiveSession, audioFormat: string = 'pcm_s16le'): SttSessionConfig {
+    // NOTE: contextTerms are stored in DB but NOT sent to Soniox
+    // Soniox API does not support 'context' field and returns "malformed request" error
+    
     const sttConfig: SttSessionConfig = {
       sessionId: session.id,
       model: config.soniox.model,
@@ -393,28 +409,30 @@ class SessionManager extends EventEmitter {
       sampleRate: 16000,
       numChannels: 1,
       languageHints: [session.dbSession.inputLanguage],
-      context: Array.isArray(session.dbSession.contextTerms) 
-        ? session.dbSession.contextTerms as string[]
-        : [],
       enableSpeakerDiarization: true,
       enableLanguageIdentification: true,
       enableEndpointDetection: true,
+      trailing_silence_ms: 200, // Aggressive finalization (default ~700ms)
       clientReferenceId: session.id,
     };
 
-    // Add translation configuration
+    // ALWAYS enable Soniox translation (forces aggressive token finalization)
+    // This makes Soniox finalize tokens every 2-3 words instead of waiting for <end>
+    // When translationEngine is 'deepl', we ignore Soniox translations and use DeepL instead
     const translationType = session.dbSession.translationType as TranslationType;
     if (translationType === 'ONE_WAY' && session.dbSession.targetLanguage) {
       sttConfig.translation = {
         type: 'one_way',
         targetLanguage: session.dbSession.targetLanguage,
       };
+      console.log(`[SessionManager] Soniox translation enabled to force aggressive finalization | Target: ${session.dbSession.targetLanguage} | Trailing silence: ${sttConfig.trailing_silence_ms}ms`);
     } else if (translationType === 'TWO_WAY' && session.dbSession.languageA && session.dbSession.languageB) {
       sttConfig.translation = {
         type: 'two_way',
         languageA: session.dbSession.languageA,
         languageB: session.dbSession.languageB,
       };
+      console.log(`[SessionManager] Soniox translation enabled to force aggressive finalization | Languages: ${session.dbSession.languageA} ↔ ${session.dbSession.languageB} | Trailing silence: ${sttConfig.trailing_silence_ms}ms`);
     }
 
     return sttConfig;
@@ -584,7 +602,28 @@ class SessionManager extends EventEmitter {
         }
       }
 
+      // ========================================================================
+      // STEP 3: BROADCAST TO AUDIENCE (critical path - lowest latency)
+      // Only broadcast FINAL tokens (Soniox translation forces aggressive finalization)
+      // ========================================================================
+      const broadcastTime = new Date().toISOString();
+      const hasFinalTokens = processed.finalTokens.length > 0;
+      
+      // Only broadcast final tokens
+      if (hasFinalTokens) {
+        this.broadcastToAudience(sessionId, {
+          type: 'tokens',
+          tokens: processed.finalTokens,
+        });
+
+        // Log detailed token info to debug what we're broadcasting
+        const tokenTexts = processed.finalTokens.map((t: SttToken) => `"${t.text}"`).join(', ');
+        const hasEndToken = processed.finalTokens.some((t: SttToken) => t.text === '<end>');
+        console.log(`[TIMING] ✓ ORIGINAL tokens broadcast at ${broadcastTime} | Session: ${sessionId} | Count: ${processed.finalTokens.length} | Tokens: [${tokenTexts}]${hasEndToken ? ' ⚠️ INCLUDES <end>' : ''}`);
+      }
+
       // Check for <end> token and prepare utterance finalization
+      // This happens AFTER broadcast, so it doesn't delay the audience
       session.utteranceBuffer.push(...processed.tokensForBuffer);
       const utteranceTokensToFinalize = processed.hasEndToken && session.utteranceBuffer.length > 0
         ? [...session.utteranceBuffer]
@@ -593,14 +632,6 @@ class SessionManager extends EventEmitter {
       if (processed.hasEndToken) {
         session.utteranceBuffer = []; // Clear buffer immediately
       }
-
-      // ========================================================================
-      // STEP 3: BROADCAST TO AUDIENCE (critical path - lowest latency)
-      // ========================================================================
-      this.broadcastToAudience(sessionId, {
-        type: 'tokens',
-        tokens,
-      });
 
       // METRICS: Record backend processing time (includes broadcast)
       const backendEndTime = performance.now();
@@ -622,6 +653,16 @@ class SessionManager extends EventEmitter {
         processed.newSpeakers,
         utteranceTokensToFinalize
       );
+
+      // ========================================================================
+      // STEP 5: DEEPL TRANSLATION (async, non-blocking, separate stream)
+      // Only if translationEngine === 'deepl'
+      // ========================================================================
+      if (config.translationEngine === 'deepl' && processed.finalTokens.length > 0) {
+        const enqueueTime = new Date().toISOString();
+        console.log(`[TIMING] → DeepL translation ENQUEUED at ${enqueueTime} | Session: ${sessionId} | Tokens: ${processed.finalTokens.length}`);
+        this.enqueueDeepLTranslation(sessionId, processed.finalTokens);
+      }
     } catch (error) {
       console.error(
         `[SessionManager] Error processing tokens for session ${sessionId}:`,
@@ -906,6 +947,249 @@ class SessionManager extends EventEmitter {
           }
         }
       }
+    }
+  }
+
+  /**
+   * Enqueue DeepL translation jobs for final ORIGINAL tokens
+   * Called after broadcasting original tokens (non-blocking, async)
+   */
+  private enqueueDeepLTranslation(sessionId: string, finalTokens: SttToken[]): void {
+    const session = this.sessions.get(sessionId);
+    if (!session || !session.contextWindowBuffer || !session.deeplQueue) {
+      return; // DeepL not enabled for this session
+    }
+
+    // Filter to ORIGINAL/NONE final tokens only (skip TRANSLATION tokens, skip <end>)
+    const originalFinalTokens = finalTokens.filter(
+      (t) => t.isFinal && 
+             (t.translationStatus === 'ORIGINAL' || t.translationStatus === 'NONE') &&
+             t.text !== '<end>'
+    );
+
+    if (originalFinalTokens.length === 0) {
+      return; // Nothing to translate
+    }
+
+    // Group by speaker
+    const tokensBySpeaker = new Map<string, SttToken[]>();
+    for (const token of originalFinalTokens) {
+      const speakerKey = token.speaker || 'unknown';
+      if (!tokensBySpeaker.has(speakerKey)) {
+        tokensBySpeaker.set(speakerKey, []);
+      }
+      tokensBySpeaker.get(speakerKey)!.push(token);
+    }
+
+    // Get session context (DeepL conversation context)
+    const sessionContext = session.dbSession.sessionContext || '';
+
+    // Get GLOBAL previous 20 final ORIGINAL token texts (before adding current batch)
+    // Context is global across all speakers
+    const prev20Texts = session.contextWindowBuffer.getLastAsString('global', 20, ' ');
+    
+    // Build global context: session context + previous 20 tokens (from any speaker)
+    const contextParts: string[] = [];
+    if (sessionContext) {
+      contextParts.push(sessionContext);
+    }
+    if (prev20Texts) {
+      contextParts.push(`Previous: ${prev20Texts}`);
+    }
+    const globalContext = contextParts.join('\n\n');
+
+    // Get source and target languages
+    const sourceLang = session.dbSession.inputLanguage;
+    const targetLang = session.dbSession.targetLanguage || session.dbSession.inputLanguage;
+
+    // Create a job for each speaker (all using same global context)
+    for (const [speakerKey, tokens] of tokensBySpeaker) {
+      if (speakerKey === 'unknown') continue;
+
+      // Join token texts
+      const text = tokens.map((t) => t.text).join('').trim();
+      if (!text) continue;
+
+      // Extract timing metadata from first/last token
+      const timingMeta = {
+        startMs: tokens[0].startMs,
+        endMs: tokens[tokens.length - 1].endMs,
+        language: tokens[0].language,
+      };
+
+      // Create job with global context
+      const job: DeepLTranslationJob = {
+        sessionId,
+        speakerKey,
+        text,
+        context: globalContext,
+        sourceLang,
+        targetLang,
+        timingMeta,
+      };
+
+      session.deeplQueue.push(job);
+
+      // Update GLOBAL context window buffer with current batch (for next translation)
+      session.contextWindowBuffer.pushMany('global', tokens.map((t) => t.text));
+    }
+
+    // Start processing if not already running
+    if (!session.deeplProcessing && session.deeplQueue.length > 0) {
+      this.processDeepLQueue(sessionId).catch((error) => {
+        console.error(`[SessionManager] DeepL queue processing failed for session ${sessionId}:`, error);
+      });
+    }
+  }
+
+  /**
+   * Process DeepL translation queue
+   * Batches jobs and calls DeepL worker
+   */
+  private async processDeepLQueue(sessionId: string): Promise<void> {
+    const session = this.sessions.get(sessionId);
+    if (!session || !session.deeplQueue) return;
+
+    // Mark as processing
+    session.deeplProcessing = true;
+
+    while (session.deeplQueue.length > 0) {
+      // Take a micro-batch (e.g., up to 5 jobs at once)
+      const batchSize = Math.min(5, session.deeplQueue.length);
+      const jobs = session.deeplQueue.splice(0, batchSize);
+
+      try {
+        // Call DeepL worker
+        const result = await this.workerPool.execute('deepl-batching', { jobs });
+
+        // Broadcast translated tokens for each result
+        for (const translationResult of result.results) {
+          this.broadcastDeepLTranslation(
+            translationResult.sessionId,
+            translationResult.speakerKey,
+            translationResult.translatedText,
+            translationResult.timingMeta
+          );
+
+          // Persist translated token to DB (fire-and-forget)
+          this.persistDeepLTranslationAsync(
+            translationResult.sessionId,
+            translationResult.speakerKey,
+            translationResult.translatedText,
+            translationResult.timingMeta
+          );
+        }
+      } catch (error) {
+        console.error(`[SessionManager] DeepL batch translation failed for session ${sessionId}:`, error);
+        // Continue processing remaining jobs
+      }
+    }
+
+    // Mark as not processing
+    session.deeplProcessing = false;
+  }
+
+  /**
+   * Broadcast DeepL translation as a separate tokens message
+   * Creates synthetic TRANSLATION token(s)
+   * Also updates the in-memory dialogue buffer
+   */
+  private broadcastDeepLTranslation(
+    sessionId: string,
+    speakerKey: string,
+    translatedText: string,
+    timingMeta?: { startMs?: number; endMs?: number; language?: string }
+  ): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+
+    // Get target language
+    const targetLang = session.dbSession.targetLanguage || session.dbSession.inputLanguage;
+
+    // Create synthetic TRANSLATION token
+    const translationToken: SttToken = {
+      text: translatedText,
+      isFinal: true,
+      speaker: speakerKey,
+      translationStatus: 'TRANSLATION',
+      language: targetLang,
+      sourceLanguage: timingMeta?.language || session.dbSession.inputLanguage,
+      startMs: timingMeta?.startMs,
+      endMs: timingMeta?.endMs,
+      confidence: 1.0, // Synthetic token, assume high confidence
+    };
+
+    // Update dialogue buffer with translated text
+    // Find the most recent turn for this speaker and add translation
+    const lastTurn = session.dialogueBuffer[session.dialogueBuffer.length - 1];
+    if (lastTurn && lastTurn.speakerId === speakerKey) {
+      const lastMsg = lastTurn.messages[lastTurn.messages.length - 1];
+      if (lastMsg && !lastMsg.translatedText) {
+        lastMsg.translatedText = translatedText;
+        console.log(`[DialogueBuffer] Updated last message with DeepL translation for speaker ${speakerKey}`);
+      }
+    }
+
+    // Broadcast as a separate tokens message
+    const broadcastTime = new Date().toISOString();
+    this.broadcastToAudience(sessionId, {
+      type: 'tokens',
+      tokens: [translationToken],
+    });
+
+    console.log(
+      `[TIMING] ✓ TRANSLATED tokens broadcast at ${broadcastTime} | Session: ${sessionId}, Speaker: ${speakerKey} | Text: "${translatedText.substring(0, 50)}..."`
+    );
+  }
+
+  /**
+   * Persist DeepL translation token to database (fire-and-forget)
+   */
+  private async persistDeepLTranslationAsync(
+    sessionId: string,
+    speakerKey: string,
+    translatedText: string,
+    timingMeta?: { startMs?: number; endMs?: number; language?: string }
+  ): Promise<void> {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+
+    try {
+      // Get speaker ID from map
+      const speakerInfo = session.speakers.get(speakerKey);
+      if (!speakerInfo) {
+        console.warn(`[SessionManager] Speaker ${speakerKey} not found in session ${sessionId}`);
+        return;
+      }
+
+      // Get target language
+      const targetLang = session.dbSession.targetLanguage || session.dbSession.inputLanguage;
+
+      // Create translated token in DB
+      const dbToken = await prisma.token.create({
+        data: {
+          sessionId,
+          text: translatedText,
+          startMs: timingMeta?.startMs ?? null,
+          endMs: timingMeta?.endMs ?? null,
+          isFinal: true,
+          translationStatus: 'TRANSLATION',
+          language: targetLang,
+          sourceLanguage: timingMeta?.language || session.dbSession.inputLanguage,
+          confidence: 1.0,
+          speakerId: speakerInfo.id,
+        },
+      });
+
+      console.log(
+        `[DB] ✓ Persisted DeepL translation token to DB | Session: ${sessionId}, Speaker: ${speakerKey}, Token ID: ${dbToken.id}`
+      );
+    } catch (error) {
+      console.error(
+        `[SessionManager] Failed to persist DeepL translation for session ${sessionId}:`,
+        error
+      );
+      // Don't throw - fire-and-forget
     }
   }
 

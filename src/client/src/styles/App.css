@@ -223,6 +223,10 @@
   margin-bottom: 1rem;
 }
 
+.optional-section-content {
+  padding: 0;
+}
+
 /* Buttons - Modern Teal Theme */
 .btn-primary,
 .btn-secondary,

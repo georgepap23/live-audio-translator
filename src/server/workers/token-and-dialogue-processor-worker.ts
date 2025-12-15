@@ -93,7 +93,8 @@ export async function processTokensAndDialogue(input: TokenAndDialogueInput): Pr
   
   // Check for end token
   const hasEndToken = finalTokens.some(t => t.text === '<end>');
-  const tokensForBuffer = finalTokens.filter(t => t.text !== '<end>');
+  // Include <end> tokens in the buffer so they're displayed in the frontend
+  const tokensForBuffer = finalTokens;
   
   // ========================================================================
   // STEP 2: DIALOGUE BUFFER UPDATE
@@ -108,7 +109,7 @@ export async function processTokensAndDialogue(input: TokenAndDialogueInput): Pr
     const speakerGroups = new Map<string, { original: string[]; translated: string[] }>();
     
     for (const token of finalTokens) {
-      if (token.text === '<end>') continue;
+      // Include <end> tokens now so they're visible in the frontend
       
       const speakerId = token.speaker || 'unknown';
       if (speakerId === 'unknown') continue;

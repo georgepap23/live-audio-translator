@@ -90,6 +90,34 @@ export const config = {
   // TTS Provider selection
   ttsProvider: process.env.TTS_PROVIDER || 'elevenlabs',
 
+  // Translation engine selection
+  translationEngine:'deepl',
+
+  // DeepL translation service (optional - used when translationEngine === 'deepl')
+  deepl: {
+    apiKey: process.env.DEEPL_API_KEY || '',
+    endpoint: process.env.DEEPL_API_URL || 'https://api-free.deepl.com/v2/translate',
+    // Request defaults (mirroring DeepL API options)
+    defaults: {
+      show_billed_characters: true,
+      split_sentences: '1' as const, // '0' = no splitting, '1' = default, 'nonewlines' = no splitting on newlines
+      preserve_formatting: false,
+      formality: 'default' as const, // 'default', 'more', 'less', 'prefer_more', 'prefer_less'
+      model_type: 'quality_optimized' as const, // 'quality_optimized' or 'latency_optimized'
+      tag_handling: undefined as string | undefined, // 'html' or 'xml'
+      tag_handling_version: undefined as string | undefined, // 'v1'
+      outline_detection: true,
+      enable_beta_languages: false,
+      // Optional advanced features (set to undefined if not used)
+      glossary_id: undefined as string | undefined,
+      style_id: undefined as string | undefined,
+      custom_instructions: undefined as string[] | undefined,
+      non_splitting_tags: undefined as string[] | undefined,
+      splitting_tags: undefined as string[] | undefined,
+      ignore_tags: undefined as string[] | undefined,
+    },
+  },
+
   // Database
   databaseUrl: process.env.DATABASE_URL || '',
 };

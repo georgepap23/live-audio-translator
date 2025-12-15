@@ -155,11 +155,19 @@ class SonioxSttSession extends EventEmitter implements SttSession {
       sample_rate: this.sessionConfig.sampleRate,
       num_channels: this.sessionConfig.numChannels,
       language_hints: this.sessionConfig.languageHints,
-      enable_speaker_diarization: this.sessionConfig.enableSpeakerDiarization,
-      enable_language_identification: this.sessionConfig.enableLanguageIdentification,
-      enable_endpoint_detection: this.sessionConfig.enableEndpointDetection,
       client_reference_id: this.sessionConfig.clientReferenceId || this.sessionId,
     };
+
+    // Add optional boolean flags only if they're explicitly enabled
+    if (this.sessionConfig.enableSpeakerDiarization) {
+      sonioxConfig.enable_speaker_diarization = true;
+    }
+    if (this.sessionConfig.enableLanguageIdentification) {
+      sonioxConfig.enable_language_identification = true;
+    }
+    if (this.sessionConfig.enableEndpointDetection) {
+      sonioxConfig.enable_endpoint_detection = true;
+    }
 
     // Add context terms if provided
     if (this.sessionConfig.context && this.sessionConfig.context.length > 0) {
@@ -274,14 +282,45 @@ class SonioxSttSession extends EventEmitter implements SttSession {
         }
         this.lastTokenReceiveTime = tokenReceiveTime;
         
-        // Log token summary only when there are final tokens or translations (reduce noise)
-        const finalCount = tokens.filter(t => t.isFinal).length;
-        const translationCount = tokens.filter(t => t.translationStatus === 'TRANSLATION').length;
-        if (finalCount > 0 || translationCount > 0) {
-          console.log(`[Soniox] Session ${this.sessionId} received ${tokens.length} tokens (${finalCount} final, ${translationCount} translations)`);
+        // OPTION 4: Translation Sync Trick
+        // When Soniox sends TRANSLATION tokens, it means those utterances are finalized.
+        // We use this as a trigger to force-finalize pending ORIGINAL tokens in the same batch.
+        // This is the "glitch" we observed - Soniox finalizes more aggressively when translation is enabled.
+        let tokensToEmit = tokens;
+        let hadTranslationTokens = false;
+        
+        if (config.translationEngine === 'deepl') {
+          // Check if this batch contains TRANSLATION tokens (before filtering)
+          hadTranslationTokens = tokens.some(t => t.translationStatus === 'TRANSLATION');
+          
+          // If translation tokens are present, force-finalize ALL original tokens in this batch
+          if (hadTranslationTokens) {
+            tokensToEmit = tokens.map(t => {
+              if (t.translationStatus === 'ORIGINAL' && !t.isFinal) {
+                // Force finalize this pending token
+                return { ...t, isFinal: true };
+              }
+              return t;
+            });
+            console.log(`[Soniox] 🎯 Translation sync trigger detected - force-finalized ${tokensToEmit.filter(t => t.translationStatus === 'ORIGINAL' && t.isFinal).length} original tokens`);
+          }
+          
+          // Now filter out TRANSLATION tokens (we only want ORIGINAL tokens)
+          tokensToEmit = tokensToEmit.filter(t => t.translationStatus !== 'TRANSLATION');
         }
         
-        this.emit('tokens', tokens);
+        // Log token summary only when there are final tokens or translations (reduce noise)
+        const finalCount = tokensToEmit.filter(t => t.isFinal).length;
+        const pendingCount = tokensToEmit.filter(t => !t.isFinal).length;
+        if (finalCount > 0 || hadTranslationTokens) {
+          // Log detailed info about what tokens became final
+          const finalTokenTexts = tokensToEmit.filter(t => t.isFinal && t.translationStatus !== 'TRANSLATION').map(t => `"${t.text}"`).join(', ');
+          console.log(`[Soniox] Session ${this.sessionId} received ${tokensToEmit.length} tokens (${finalCount} final, ${pendingCount} pending)${hadTranslationTokens ? ' ⚡ TRANSLATION-TRIGGERED' : ''}${finalCount > 0 ? ` | Final tokens: [${finalTokenTexts}]` : ''}`);
+        }
+        
+        if (tokensToEmit.length > 0) {
+          this.emit('tokens', tokensToEmit);
+        }
       }
     } catch (error) {
       console.error(`[Soniox] Failed to parse message for session ${this.sessionId}:`, error);

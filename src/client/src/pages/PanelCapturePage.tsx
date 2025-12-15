@@ -28,6 +28,7 @@ interface SessionInfo {
   inputLanguage: string;
   translationType: string;
   targetLanguage?: string;
+  contextTerms?: string[];
 }
 
 export function PanelCapturePage() {
@@ -162,6 +163,16 @@ export function PanelCapturePage() {
                   <span>→ {session.targetLanguage.toUpperCase()}</span>
                 )}
               </div>
+              {session.contextTerms && session.contextTerms.length > 0 && (
+                <div className="session-context">
+                  <label>Session Context:</label>
+                  <div className="context-tags">
+                    {session.contextTerms.map((term, index) => (
+                      <span key={index} className="context-tag">{term}</span>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </header>

@@ -64,7 +64,6 @@ export class WorkerPool extends EventEmitter {
     // Map task types to worker scripts
     this.workerScripts.set('token-and-dialogue', 'token-and-dialogue-processor-worker.js');
     this.workerScripts.set('deepl-batching', 'deepl-batching-worker.js');
-    this.workerScripts.set('translation-merge', 'translation-merge-worker.js');
     
     console.log(
       `[WorkerPool] Initializing with ${this.workerCount} workers ` +

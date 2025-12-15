@@ -98,27 +98,6 @@ export interface DeepLBatchingResult extends WorkerResult {
 }
 
 /**
- * Translation merge task
- */
-export interface TranslationMergeTask extends WorkerTask {
-  type: 'translation-merge';
-  data: {
-    originalTokens: SttToken[];
-    translatedText: string;
-    sessionId: string;
-  };
-}
-
-/**
- * Translation merge result
- */
-export interface TranslationMergeResult extends WorkerResult {
-  data: {
-    tokens: SttToken[];
-  };
-}
-
-/**
  * Token and Dialogue combined task (merges token-processing + dialogue-buffer)
  */
 export interface TokenAndDialogueTask extends WorkerTask {

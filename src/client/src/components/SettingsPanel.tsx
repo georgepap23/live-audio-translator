@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import './SettingsPanel.css';
 
-type DisplayMode = 'original' | 'translation' | 'both';
+type DisplayMode = 'original' | 'translation';
 type FontSize = 'small' | 'medium' | 'large';
 
 interface SettingsPanelProps {
@@ -54,12 +54,6 @@ export function SettingsPanel({
                   onClick={() => onDisplayModeChange('translation')}
                 >
                   Translation
-                </button>
-                <button
-                  className={`btn-option ${displayMode === 'both' ? 'active' : ''}`}
-                  onClick={() => onDisplayModeChange('both')}
-                >
-                  Both
                 </button>
               </div>
             </div>
