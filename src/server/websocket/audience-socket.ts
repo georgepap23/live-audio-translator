@@ -11,6 +11,10 @@ import { sessionManager } from '../sessions/session-manager.js';
 import type { AudienceToServerMessage, ServerToAudienceMessage } from '../../shared/types.js';
 import { metricsCollector } from '../metrics/metrics-collector.js';
 
+const ALLOWED_TARGET_LANGUAGES = new Set([
+  'en', 'el', 'es', 'fr', 'de', 'it', 'pt', 'ru', 'zh', 'ja',
+]);
+
 /**
  * Handle audience WebSocket connection
  */
@@ -75,6 +79,26 @@ export function handleAudienceSocket(ws: WebSocket, request: IncomingMessage): v
             console.log(`[AudienceSocket] TTS preference set successfully`);
           } else {
             console.warn(`[AudienceSocket] Cannot set TTS preference - no subscribed session`);
+          }
+          break;
+
+        case 'set_target_language':
+          if (!subscribedSessionId) {
+            console.warn(`[AudienceSocket] Cannot set target language - no subscribed session`);
+            break;
+          }
+          {
+            const lang = (message as { language: string }).language;
+            const normalized = (lang || '').trim().toLowerCase();
+            if (!ALLOWED_TARGET_LANGUAGES.has(normalized)) {
+              console.warn(`[AudienceSocket] Unsupported target language requested: "${normalized}"`);
+              sendError(ws, `Unsupported target language: ${normalized}`);
+              break;
+            }
+            sessionManager.setTargetLanguage(subscribedSessionId, normalized).catch((err) => {
+              console.error(`[AudienceSocket] Failed to update target language:`, err);
+              sendError(ws, err instanceof Error ? err.message : 'Failed to update target language');
+            });
           }
           break;
 

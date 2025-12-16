@@ -12,6 +12,7 @@
 import { EventEmitter } from 'events';
 import type WebSocket from 'ws';
 import { prisma } from '../db/client.js';
+import type { Session } from '@prisma/client';
 import { config } from '../config.js';
 import { getSttProvider, type SttSession } from '../services/stt/index.js';
 import { getTtsProvider, type TtsSession } from '../services/tts/index.js';
@@ -32,6 +33,8 @@ import { AUDIO_QUEUE_CONFIG, TOKEN_QUEUE_CONFIG, TTS_QUEUE_CONFIG } from '../uti
 import { WorkerPool } from '../workers/worker-pool.js';
 import { ContextWindowBuffer } from '../utils/context-window-buffer.js';
 import type { DeepLTranslationJob } from '../workers/deepl-batching-worker.js';
+
+type TtsQueuedChunk = { audio: Buffer; format: TtsAudioFormat };
 
 /**
  * Dialogue turn - a single "card" in the conversation
@@ -55,22 +58,13 @@ interface DialogueTurn {
  */
 interface ActiveSession {
   id: string;
-  dbSession: {
-    id: string;
-    name: string;
-    inputLanguage: string;
-    translationType: string;
-    targetLanguage: string | null;
-    languageA: string | null;
-    languageB: string | null;
-    contextTerms: unknown;
-    sessionContext: string | null;
-    status: string;
-    createdAt: Date;
-  };
+  dbSession: Session;
   sttSession: SttSession | null;
   audienceClients: Set<WebSocket>;
   panelClient: WebSocket | null;
+  
+  // Dynamic config (can change mid-session)
+  currentTargetLanguage?: string; // Current translation/TTS target language (runtime)
   
   // Token buffers (for processing)
   finalTokens: SttToken[];
@@ -131,7 +125,7 @@ class SessionManager extends EventEmitter {
   private sequenceManager = new SequenceManager();
   private audioQueues: Map<string, OrderedQueue<Buffer>> = new Map();
   private tokenQueues: Map<string, OrderedQueue<SttToken[]>> = new Map();
-  private ttsQueues: Map<string, OrderedQueue<Buffer>> = new Map();
+  private ttsQueues: Map<string, OrderedQueue<TtsQueuedChunk>> = new Map();
   private workerPool = new WorkerPool();
 
   constructor() {
@@ -142,6 +136,31 @@ class SessionManager extends EventEmitter {
     } else {
       console.log(`[SessionManager] TTS disabled (no API key configured)`);
     }
+  }
+
+  /**
+   * Determine voice key for a given language + speaker number.
+   * Deterministic rule:
+   * - speaker 1 => female
+   * - speaker 2 => male
+   * - speaker 3 => female
+   * - speaker 4 => male
+   */
+  private getVoiceKeyForLanguageAndSpeaker(language: string, speakerNumber: number): string {
+    const gender = speakerNumber % 2 === 1 ? 'f' : 'm';
+    return `${language}_${gender}`;
+  }
+
+  /**
+   * Resolve ElevenLabs voiceId from language + speaker number with fallback.
+   */
+  private resolveVoiceId(language: string, speakerNumber: number): { voiceId: string; voiceKey: string } {
+    const voiceKey = this.getVoiceKeyForLanguageAndSpeaker(language, speakerNumber);
+    const mapped = config.elevenlabs.voiceMap[voiceKey];
+    return {
+      voiceId: mapped || config.elevenlabs.defaultVoiceId,
+      voiceKey,
+    };
   }
 
   /**
@@ -163,6 +182,7 @@ class SessionManager extends EventEmitter {
         languageB: sessionConfig.languageB,
         contextTerms: sessionConfig.contextTerms || [],
         sessionContext: sessionConfig.sessionContext || null,
+        sonioxGeneralContext: sessionConfig.sonioxGeneralContext as any, // Prisma JSON limitation - cast needed for typed arrays
         config: {
           model: config.soniox.model,
           audioFormat: 'pcm_s16le',
@@ -180,6 +200,7 @@ class SessionManager extends EventEmitter {
       sttSession: null,
       audienceClients: new Set(),
       panelClient: null,
+      currentTargetLanguage: dbSession.targetLanguage ?? undefined,
       finalTokens: [],
       pendingTokens: [],
       utteranceBuffer: [],
@@ -315,25 +336,12 @@ class SessionManager extends EventEmitter {
       if (this.ttsProvider) {
         console.log(`[SessionManager] Initializing TTS for session ${sessionId}`);
         try {
-          // Determine which language to use for TTS (prefer target language for translation)
-          const ttsLanguage = session.dbSession.targetLanguage || session.dbSession.inputLanguage;
-          
-          // Select voice ID based on language (use language-specific voice if available)
-          let voiceId = config.elevenlabs.defaultVoiceId;
-          let voiceKey = ttsLanguage;
-          
-          // Handle gender-specific voices (e.g., el_ma, el_fe)
-          // For Greek (el), default to male voice (el_ma) if no gender-specific key found
-          if (ttsLanguage === 'el' && !config.elevenlabs.voiceMap[ttsLanguage]) {
-            voiceKey = 'el_ma'; // Default to male Greek voice
-          }
-          
-          if (voiceKey && config.elevenlabs.voiceMap[voiceKey]) {
-            voiceId = config.elevenlabs.voiceMap[voiceKey];
-            console.log(`[SessionManager] Using language-specific voice for ${voiceKey}: ${voiceId}`);
-          } else {
-            console.log(`[SessionManager] Using default multilingual voice: ${voiceId}`);
-          }
+          // Determine which language to use for TTS (prefer dynamic target language)
+          const ttsLanguage = session.currentTargetLanguage || session.dbSession.targetLanguage || session.dbSession.inputLanguage;
+
+          // Select a deterministic voice for speaker 1 (female by default)
+          const { voiceId, voiceKey } = this.resolveVoiceId(ttsLanguage, 1);
+          console.log(`[SessionManager] Using TTS voice for init (${voiceKey}): ${voiceId}`);
           
           // Note: This session is not used for synthesis - we create per-utterance sessions
           // in synthesizeTtsAsync() to handle speaker-specific voices and format negotiation
@@ -399,9 +407,6 @@ class SessionManager extends EventEmitter {
    * @param audioFormat - Audio format: 'pcm_s16le' for raw PCM (required by Soniox real-time API)
    */
   private buildSttConfig(session: ActiveSession, audioFormat: string = 'pcm_s16le'): SttSessionConfig {
-    // NOTE: contextTerms are stored in DB but NOT sent to Soniox
-    // Soniox API does not support 'context' field and returns "malformed request" error
-    
     const sttConfig: SttSessionConfig = {
       sessionId: session.id,
       model: config.soniox.model,
@@ -415,6 +420,50 @@ class SessionManager extends EventEmitter {
       trailing_silence_ms: 200, // Aggressive finalization (default ~700ms)
       clientReferenceId: session.id,
     };
+
+    // Build Soniox context object (https://soniox.com/docs/stt/concepts/context)
+    const sonioxContext: any = {};
+    let hasContext = false;
+
+    // 1. General context (structured metadata: domain, topic, speakers, etc.)
+    if (Array.isArray(session.dbSession.sonioxGeneralContext) && session.dbSession.sonioxGeneralContext.length > 0) {
+      const generalContext = session.dbSession.sonioxGeneralContext as { key: string; value: string }[];
+      // Only include non-empty values
+      const filteredGeneral = generalContext.filter(item => item.value && item.value.trim());
+      if (filteredGeneral.length > 0) {
+        sonioxContext.general = filteredGeneral;
+        hasContext = true;
+      }
+    }
+
+    // 2. Text context (longer free-form background)
+    if (session.dbSession.sessionContext && session.dbSession.sessionContext.trim()) {
+      sonioxContext.text = session.dbSession.sessionContext.trim();
+      hasContext = true;
+    }
+
+    // 3. Terms (domain-specific or uncommon words)
+    if (Array.isArray(session.dbSession.contextTerms) && session.dbSession.contextTerms.length > 0) {
+      const terms = session.dbSession.contextTerms as string[];
+      const filteredTerms = terms.filter(term => term && term.trim());
+      if (filteredTerms.length > 0) {
+        sonioxContext.terms = filteredTerms;
+        hasContext = true;
+      }
+    }
+
+    // Only add context if we have something to send
+    if (hasContext) {
+      sttConfig.context = sonioxContext;
+      console.log(`[SessionManager] Soniox context configured:`, {
+        hasGeneral: !!sonioxContext.general,
+        generalCount: sonioxContext.general?.length || 0,
+        hasText: !!sonioxContext.text,
+        textLength: sonioxContext.text?.length || 0,
+        hasTerms: !!sonioxContext.terms,
+        termsCount: sonioxContext.terms?.length || 0,
+      });
+    }
 
     // ALWAYS enable Soniox translation (forces aggressive token finalization)
     // This makes Soniox finalize tokens every 2-3 words instead of waiting for <end>
@@ -588,16 +637,14 @@ class SessionManager extends EventEmitter {
       session.lastSpeakerId = processed.lastSpeakerId;
 
       // Update voice mapping for new speakers (main thread only)
-      const ttsLanguage = session.dbSession.targetLanguage || session.dbSession.inputLanguage;
+      const ttsLanguage = session.currentTargetLanguage || session.dbSession.targetLanguage || session.dbSession.inputLanguage;
       if (ttsLanguage) {
         for (const newSpeaker of processed.newSpeakers) {
           const speakerNumber = parseInt(newSpeaker.sonioxLabel) || session.speakers.size;
           if (!session.speakerVoiceMap.has(newSpeaker.sonioxLabel)) {
-            const voiceKey = `${ttsLanguage}_${speakerNumber}`;
-            if (config.elevenlabs.voiceMap[voiceKey]) {
-              session.speakerVoiceMap.set(newSpeaker.sonioxLabel, voiceKey);
-              console.log(`[SessionManager] Assigned voice ${voiceKey} to speaker ${newSpeaker.sonioxLabel}`);
-            }
+            const voiceKey = this.getVoiceKeyForLanguageAndSpeaker(ttsLanguage, speakerNumber);
+            session.speakerVoiceMap.set(newSpeaker.sonioxLabel, voiceKey);
+            console.log(`[SessionManager] Assigned voice ${voiceKey} to speaker ${newSpeaker.sonioxLabel}`);
           }
         }
       }
@@ -1000,7 +1047,7 @@ class SessionManager extends EventEmitter {
 
     // Get source and target languages
     const sourceLang = session.dbSession.inputLanguage;
-    const targetLang = session.dbSession.targetLanguage || session.dbSession.inputLanguage;
+    const targetLang = session.currentTargetLanguage || session.dbSession.targetLanguage || session.dbSession.inputLanguage;
 
     // Create a job for each speaker (all using same global context)
     for (const [speakerKey, tokens] of tokensBySpeaker) {
@@ -1104,7 +1151,7 @@ class SessionManager extends EventEmitter {
     if (!session) return;
 
     // Get target language
-    const targetLang = session.dbSession.targetLanguage || session.dbSession.inputLanguage;
+    const targetLang = session.currentTargetLanguage || session.dbSession.targetLanguage || session.dbSession.inputLanguage;
 
     // Create synthetic TRANSLATION token
     const translationToken: SttToken = {
@@ -1140,6 +1187,34 @@ class SessionManager extends EventEmitter {
     console.log(
       `[TIMING] ✓ TRANSLATED tokens broadcast at ${broadcastTime} | Session: ${sessionId}, Speaker: ${speakerKey} | Text: "${translatedText.substring(0, 50)}..."`
     );
+
+    // ----------------------------------------------------------------------------
+    // TTS trigger for DeepL translations
+    //
+    // IMPORTANT:
+    // Utterances are often finalized BEFORE DeepL results arrive, so `finalizeUtterances()`
+    // cannot reliably queue TTS from `textTranslated`. This ensures TTS is generated for
+    // the same translated text that the audience sees.
+    // ----------------------------------------------------------------------------
+    const hasTtsEnabledClients = Array.from(session.audienceTtsEnabled.values()).some(v => v === true);
+    if (!translatedText || !translatedText.trim()) {
+      console.warn(`[SessionManager] Skipping TTS from DeepL translation - empty translatedText (session ${sessionId})`);
+      return;
+    }
+    if (!this.ttsProvider || !session.ttsSession) {
+      console.warn(
+        `[SessionManager] Skipping TTS from DeepL translation - TTS not initialized (provider=${this.ttsProvider ? this.ttsProvider.name : 'none'})`
+      );
+      return;
+    }
+    if (!hasTtsEnabledClients) {
+      // Avoid wasting TTS calls when nobody is listening
+      console.log(`[SessionManager] Skipping TTS from DeepL translation - no clients have TTS enabled (session ${sessionId})`);
+      return;
+    }
+
+    // Queue TTS using the speakerKey (Soniox speaker label) so we can pick speaker-specific voices
+    this.queueTts(sessionId, translatedText, speakerKey || null);
   }
 
   /**
@@ -1163,7 +1238,7 @@ class SessionManager extends EventEmitter {
       }
 
       // Get target language
-      const targetLang = session.dbSession.targetLanguage || session.dbSession.inputLanguage;
+      const targetLang = session.currentTargetLanguage || session.dbSession.targetLanguage || session.dbSession.inputLanguage;
 
       // Create translated token in DB
       const dbToken = await prisma.token.create({
@@ -1323,6 +1398,43 @@ class SessionManager extends EventEmitter {
     
     console.log(`[SessionManager] Client TTS ${enabled ? 'enabled' : 'disabled'} for session ${sessionId} (platform: ${session.audiencePlatform.get(client)}, total enabled: ${Array.from(session.audienceTtsEnabled.values()).filter(v => v).length})`);
   }
+
+  /**
+   * Update the session target language at runtime.
+   * This affects:
+   * - DeepL target language for subsequent translations
+   * - ElevenLabs TTS language + voice selection for subsequent synthesis
+   */
+  async setTargetLanguage(sessionId: string, language: string): Promise<void> {
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      throw new Error(`Session ${sessionId} not found`);
+    }
+
+    const normalized = language.trim().toLowerCase();
+    if (!normalized) {
+      throw new Error('Target language is required');
+    }
+
+    session.currentTargetLanguage = normalized;
+    session.dbSession.targetLanguage = normalized;
+
+    // Update speaker voice map immediately so subsequent TTS uses new language voices
+    session.speakerVoiceMap.clear();
+    for (const speakerKey of session.speakers.keys()) {
+      const speakerNumber = parseInt(speakerKey) || 1;
+      const voiceKey = this.getVoiceKeyForLanguageAndSpeaker(normalized, speakerNumber);
+      session.speakerVoiceMap.set(speakerKey, voiceKey);
+    }
+
+    // Persist to DB so reconnects/GET reflect latest target
+    await prisma.session.update({
+      where: { id: sessionId },
+      data: { targetLanguage: normalized },
+    });
+
+    console.log(`[SessionManager] Updated target language for session ${sessionId} -> ${normalized}`);
+  }
   
   /**
    * Get the TTS output format for a session based on connected clients
@@ -1422,8 +1534,8 @@ class SessionManager extends EventEmitter {
         const simplifiedFormat = this.getSimplifiedFormat(outputFormat);
         console.log(`[SessionManager] TTS output format: ${outputFormat} (${simplifiedFormat})`);
         
-        // Determine which language to use for TTS
-        const ttsLanguage = session.dbSession.targetLanguage || session.dbSession.inputLanguage;
+        // Determine which language to use for TTS (prefer dynamic target language)
+        const ttsLanguage = session.currentTargetLanguage || session.dbSession.targetLanguage || session.dbSession.inputLanguage;
         
         // Get speaker-specific voice if available
         let voiceId = config.elevenlabs.defaultVoiceId;
@@ -1436,13 +1548,11 @@ class SessionManager extends EventEmitter {
             console.log(`[SessionManager] Using speaker-specific voice ${voiceKey} (${voiceId}) for speaker ${speakerId}`);
           }
         } else {
-          // Fallback: try language-specific voice
-          if (ttsLanguage && config.elevenlabs.voiceMap[ttsLanguage]) {
-            voiceId = config.elevenlabs.voiceMap[ttsLanguage];
-            console.log(`[SessionManager] Using language-specific voice for ${ttsLanguage}: ${voiceId}`);
-          } else {
-            console.log(`[SessionManager] Using default multilingual voice: ${voiceId}`);
-          }
+          // Fallback: deterministic language voice for speaker 1 (female)
+          const resolved = this.resolveVoiceId(ttsLanguage, 1);
+          voiceKey = resolved.voiceKey;
+          voiceId = resolved.voiceId;
+          console.log(`[SessionManager] Using fallback voice ${voiceKey}: ${voiceId}`);
         }
         
         // Create a temporary TTS session for this synthesis with the correct voice and format
@@ -1458,23 +1568,31 @@ class SessionManager extends EventEmitter {
         this.ttsProvider!.createSession(ttsConfig).then(tempTtsSession => {
           // Store as current session for potential cancellation
           session.currentTtsSession = tempTtsSession;
+
+          // Stats for debugging end-to-end delivery
+          let utteranceChunkCount = 0;
+          let utteranceByteCount = 0;
           
           // Set up event handlers for this synthesis
           tempTtsSession.on('audio', (audioChunk: Buffer) => {
             // Skip empty TTS audio chunks - don't assign sequence numbers to them
             if (!audioChunk || audioChunk.length === 0) {
+              console.warn(`[SessionManager] TTS emitted empty audio chunk (session ${sessionId}, format ${outputFormat})`);
               return;
             }
+
+            utteranceChunkCount++;
+            utteranceByteCount += audioChunk.length;
 
             // Get or create TTS queue for this session
             let ttsQueue = this.ttsQueues.get(sessionId);
             if (!ttsQueue) {
-              ttsQueue = new OrderedQueue(sessionId, this.sequenceManager, TTS_QUEUE_CONFIG, 'tts');
+              ttsQueue = new OrderedQueue<TtsQueuedChunk>(sessionId, this.sequenceManager, TTS_QUEUE_CONFIG, 'tts');
               
               // Set up queue event handler
               ttsQueue.on('item', (item) => {
-                const base64Audio = item.data.toString('base64');
-                this.broadcastTtsAudio(sessionId, base64Audio, simplifiedFormat);
+                const base64Audio = item.data.audio.toString('base64');
+                this.broadcastTtsAudio(sessionId, base64Audio, item.data.format);
               });
               
               // Handle backpressure
@@ -1494,15 +1612,25 @@ class SessionManager extends EventEmitter {
               });
               
               this.ttsQueues.set(sessionId, ttsQueue);
+              console.log(`[SessionManager] Created TTS ordered queue for session ${sessionId} (per-chunk format tagging enabled)`);
             }
             
             // Enqueue TTS audio chunk (non-blocking)
-            ttsQueue.enqueue(audioChunk).catch((error) => {
+            ttsQueue.enqueue({ audio: audioChunk, format: simplifiedFormat }).catch((error) => {
               console.error(
                 `[SessionManager] Failed to enqueue TTS audio for session ${sessionId}:`,
                 error
               );
             });
+
+            // Low-noise progress log (first chunk + every 25 chunks)
+            if (utteranceChunkCount === 1 || utteranceChunkCount % 25 === 0) {
+              console.log(
+                `[SessionManager] TTS audio progress (session ${sessionId}): ` +
+                `${utteranceChunkCount} chunks, ${utteranceByteCount} bytes, ` +
+                `format=${outputFormat} (${simplifiedFormat}), latestChunk=${audioChunk.length} bytes`
+              );
+            }
           });
           
           tempTtsSession.on('start', () => {
@@ -1512,6 +1640,10 @@ class SessionManager extends EventEmitter {
           tempTtsSession.on('end', () => {
             this.broadcastToAudienceTtsEnabled(sessionId, { type: 'tts_end' });
             console.timeEnd(`Total_TTS_${responseId}`);
+            console.log(
+              `[SessionManager] TTS utterance finished (session ${sessionId}): ` +
+              `${utteranceChunkCount} chunks, ${utteranceByteCount} bytes, format=${outputFormat} (${simplifiedFormat})`
+            );
             // Clean up temp session
             tempTtsSession.close();
             session.currentTtsSession = null;

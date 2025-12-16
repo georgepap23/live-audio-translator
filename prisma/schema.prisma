@@ -26,8 +26,9 @@ model Session {
   languageB       String?  // For two-way translation
   
   // Custom vocabulary and context
-  contextTerms    Json     @default("[]") // Array of special terms, names, brands (for Soniox)
-  sessionContext  String?  // Conversation topic/context for translation (for DeepL)
+  contextTerms           Json     @default("[]") // Array of special terms, names, brands (for Soniox context.terms)
+  sessionContext         String?  // Conversation topic/context (for DeepL + Soniox context.text)
+  sonioxGeneralContext   Json?    // Structured metadata for Soniox (context.general): domain, topic, speakers, etc.
   
   // Full Soniox configuration stored for reference
   config          Json     @default("{}")

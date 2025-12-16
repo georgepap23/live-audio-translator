@@ -4,12 +4,27 @@ import './SettingsPanel.css';
 type DisplayMode = 'original' | 'translation';
 type FontSize = 'small' | 'medium' | 'large';
 
+const TARGET_LANGUAGE_OPTIONS: Array<{ code: string; label: string }> = [
+  { code: 'en', label: 'English' },
+  { code: 'el', label: 'Greek (Ελληνικά)' },
+  { code: 'es', label: 'Spanish (Español)' },
+  { code: 'fr', label: 'French (Français)' },
+  { code: 'de', label: 'German (Deutsch)' },
+  { code: 'it', label: 'Italian (Italiano)' },
+  { code: 'pt', label: 'Portuguese (Português)' },
+  { code: 'ru', label: 'Russian (Русский)' },
+  { code: 'zh', label: 'Chinese (中文)' },
+  { code: 'ja', label: 'Japanese (日本語)' },
+];
+
 interface SettingsPanelProps {
   displayMode: DisplayMode;
   onDisplayModeChange: (mode: DisplayMode) => void;
   fontSize: FontSize;
   onFontSizeChange: (size: FontSize) => void;
   hasTranslation: boolean;
+  targetLanguage?: string;
+  onTargetLanguageChange?: (language: string) => void;
   // TTS settings
   ttsEnabled?: boolean;
   onTtsToggle?: (enabled: boolean) => void;
@@ -21,6 +36,8 @@ export function SettingsPanel({
   fontSize,
   onFontSizeChange,
   hasTranslation,
+  targetLanguage,
+  onTargetLanguageChange,
   ttsEnabled,
   onTtsToggle,
 }: SettingsPanelProps) {
@@ -38,6 +55,26 @@ export function SettingsPanel({
 
       {isOpen && (
         <div className="settings-dropdown">
+          {/* Target Language */}
+          {hasTranslation && onTargetLanguageChange && (
+            <div className="setting-group">
+              <label className="setting-label" htmlFor="targetLanguageSelect">Target Language</label>
+              <select
+                id="targetLanguageSelect"
+                className="select-control"
+                value={targetLanguage || 'en'}
+                onChange={(e) => onTargetLanguageChange(e.target.value)}
+              >
+                {TARGET_LANGUAGE_OPTIONS.map((opt) => (
+                  <option key={opt.code} value={opt.code}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+              <p className="setting-hint">Affects live translation and audio</p>
+            </div>
+          )}
+
           {/* Display Mode */}
           {hasTranslation && (
             <div className="setting-group">

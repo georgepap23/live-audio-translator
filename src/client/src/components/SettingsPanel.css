@@ -53,6 +53,29 @@
   font-weight: 500;
 }
 
+/* Select control */
+.select-control {
+  width: 100%;
+  padding: var(--space-sm) var(--space-md);
+  background: var(--color-bg-tertiary);
+  border: 1px solid var(--color-bg-elevated);
+  border-radius: var(--radius-md);
+  color: var(--color-text-primary);
+  font-family: var(--font-sans);
+  font-size: 0.875rem;
+  outline: none;
+  transition: all var(--transition-fast);
+}
+
+.select-control:hover {
+  background: var(--color-bg-elevated);
+}
+
+.select-control:focus {
+  border-color: var(--color-accent-primary);
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.25);
+}
+
 /* Button Group */
 .button-group {
   display: flex;

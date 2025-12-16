@@ -11,6 +11,12 @@ export type TranslationType = 'NONE' | 'ONE_WAY' | 'TWO_WAY';
 export type SessionStatus = 'CREATED' | 'ACTIVE' | 'PAUSED' | 'ENDED';
 export type TranslationStatus = 'NONE' | 'ORIGINAL' | 'TRANSLATION';
 
+// Soniox general context key-value pair
+export interface SonioxGeneralContextItem {
+  key: string;
+  value: string;
+}
+
 export interface SessionConfig {
   name: string;
   inputLanguage: string;
@@ -18,8 +24,9 @@ export interface SessionConfig {
   targetLanguage?: string;
   languageA?: string;
   languageB?: string;
-  contextTerms?: string[]; // Soniox: Special vocabulary for speech recognition
-  sessionContext?: string; // DeepL: Conversation topic/context for translation
+  contextTerms?: string[]; // Soniox: Special vocabulary for speech recognition (context.terms)
+  sessionContext?: string; // DeepL & Soniox: Conversation topic/context (Soniox: context.text, DeepL: context parameter)
+  sonioxGeneralContext?: SonioxGeneralContextItem[]; // Soniox: Structured metadata (context.general)
 }
 
 export interface Session {
@@ -33,7 +40,8 @@ export interface Session {
   languageA?: string | null;
   languageB?: string | null;
   contextTerms: string[];
-  sessionContext?: string; // DeepL: Conversation topic/context for translation
+  sessionContext?: string; // DeepL & Soniox: Conversation topic/context
+  sonioxGeneralContext?: SonioxGeneralContextItem[]; // Soniox: Structured metadata
 }
 
 // ============================================================================
@@ -133,7 +141,8 @@ export type AudienceToServerMessage =
   | { type: 'subscribe'; sessionId: string }
   | { type: 'unsubscribe' }
   | { type: 'metrics'; stage: string; latencyMs: number }
-  | { type: 'tts_toggle'; enabled: boolean; platform?: ClientPlatform }; // Enable/disable TTS with optional platform hint
+  | { type: 'tts_toggle'; enabled: boolean; platform?: ClientPlatform } // Enable/disable TTS with optional platform hint
+  | { type: 'set_target_language'; language: string }; // Change translation/TTS target language mid-session
 
 // ============================================================================
 // API Types
@@ -146,8 +155,9 @@ export interface CreateSessionRequest {
   targetLanguage?: string;
   languageA?: string;
   languageB?: string;
-  contextTerms?: string[]; // Soniox: Special vocabulary for speech recognition
-  sessionContext?: string; // DeepL: Conversation topic/context for translation
+  contextTerms?: string[]; // Soniox: Special vocabulary for speech recognition (context.terms)
+  sessionContext?: string; // DeepL & Soniox: Conversation topic/context (Soniox: context.text, DeepL: context parameter)
+  sonioxGeneralContext?: SonioxGeneralContextItem[]; // Soniox: Structured metadata (context.general)
   ttsConfig?: {
     speed?: number;
     stability?: number;
@@ -172,6 +182,14 @@ export interface GetSessionResponse {
 // STT Provider Types
 // ============================================================================
 
+// Soniox context structure (https://soniox.com/docs/stt/concepts/context)
+export interface SonioxContext {
+  general?: SonioxGeneralContextItem[]; // Structured key-value metadata (domain, topic, speakers, etc.)
+  text?: string; // Longer free-form background text or related documents
+  terms?: string[]; // Domain-specific or uncommon words
+  translation_terms?: { source: string; target: string }[]; // Custom translations for specific terms
+}
+
 export interface SttSessionConfig {
   sessionId: string;
   model: string;
@@ -179,7 +197,7 @@ export interface SttSessionConfig {
   sampleRate: number;
   numChannels: number;
   languageHints: string[];
-  context?: string[];
+  context?: SonioxContext; // Soniox context for improved accuracy
   enableSpeakerDiarization?: boolean;
   enableLanguageIdentification?: boolean;
   enableEndpointDetection?: boolean;

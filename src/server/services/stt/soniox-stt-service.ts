@@ -31,10 +31,16 @@ interface SonioxConfig {
   sample_rate: number;
   num_channels: number;
   language_hints?: string[];
-  context?: string[];
+  context?: {
+    general?: { key: string; value: string }[];
+    text?: string;
+    terms?: string[];
+    translation_terms?: { source: string; target: string }[];
+  };
   enable_speaker_diarization?: boolean;
   enable_language_identification?: boolean;
   enable_endpoint_detection?: boolean;
+  trailing_silence_ms?: number;
   translation?: {
     type: 'one_way' | 'two_way';
     target_language?: string;
@@ -169,8 +175,14 @@ class SonioxSttSession extends EventEmitter implements SttSession {
       sonioxConfig.enable_endpoint_detection = true;
     }
 
-    // Add context terms if provided
-    if (this.sessionConfig.context && this.sessionConfig.context.length > 0) {
+    // Add trailing_silence_ms if provided
+    if (this.sessionConfig.trailing_silence_ms !== undefined) {
+      sonioxConfig.trailing_silence_ms = this.sessionConfig.trailing_silence_ms;
+    }
+
+    // Add Soniox context if provided (general, text, terms, translation_terms)
+    // See: https://soniox.com/docs/stt/concepts/context
+    if (this.sessionConfig.context) {
       sonioxConfig.context = this.sessionConfig.context;
     }
 
@@ -197,8 +209,14 @@ class SonioxSttSession extends EventEmitter implements SttSession {
       audio_format: sonioxConfig.audio_format,
       sample_rate: sonioxConfig.sample_rate,
       language_hints: sonioxConfig.language_hints,
+      trailing_silence_ms: sonioxConfig.trailing_silence_ms,
       translation: sonioxConfig.translation,
       enable_speaker_diarization: sonioxConfig.enable_speaker_diarization,
+      context: sonioxConfig.context ? {
+        hasGeneral: !!(sonioxConfig.context as any).general,
+        hasText: !!(sonioxConfig.context as any).text,
+        hasTerms: !!(sonioxConfig.context as any).terms,
+      } : undefined,
     });
 
     // Send the config as JSON string (JSON.stringify automatically uses double quotes)

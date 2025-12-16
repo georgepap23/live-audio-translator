@@ -76,14 +76,50 @@ export const config = {
     // Keeping at 1.0 for consistent, low-latency response times
     speed: 1.05,
     // Language-specific voice mapping (ISO 639-1 codes)
-    // Format: 'language_speakerNumber' for speaker-specific voices
+    // Format: '{lang}_f' and '{lang}_m' for language-specific female/male voices
+    // Notes:
+    // - For languages where you don't have dedicated voices yet, we fall back to defaultVoiceId.
+    // - You can replace these IDs with your preferred ElevenLabs voices later.
     voiceMap: {
-      'en_1': '21m00Tcm4TlvDq8ikWAM', // Rachel - English/multilingual (fallback)
-      'el_1': 'aTP4J5SJLQl74WTSRXKW', // Eleni - Greek speaker 2 (female)
-      'el_2': '20zUtLxCwVzsFDWub4sB', // Stefanos - Greek speaker 1 (male)
-      // Add more voices for additional speakers:
-      // 'el_3': 'VOICE_ID_HERE', // Greek speaker 3
-      // 'el_4': 'VOICE_ID_HERE', // Greek speaker 4
+      // English
+      'en_f': '21m00Tcm4TlvDq8ikWAM', // Rachel (multilingual)
+      'en_m': '21m00Tcm4TlvDq8ikWAM', // TODO: replace with a male English voice if desired
+
+      // Greek
+      'el_f': 'aTP4J5SJLQl74WTSRXKW', // Eleni (female)
+      'el_m': '20zUtLxCwVzsFDWub4sB', // Stefanos (male)
+
+      // Spanish
+      'es_f': '21m00Tcm4TlvDq8ikWAM',
+      'es_m': '21m00Tcm4TlvDq8ikWAM',
+
+      // French
+      'fr_f': '21m00Tcm4TlvDq8ikWAM',
+      'fr_m': '21m00Tcm4TlvDq8ikWAM',
+
+      // German
+      'de_f': '21m00Tcm4TlvDq8ikWAM',
+      'de_m': '21m00Tcm4TlvDq8ikWAM',
+
+      // Italian
+      'it_f': '21m00Tcm4TlvDq8ikWAM',
+      'it_m': '21m00Tcm4TlvDq8ikWAM',
+
+      // Portuguese
+      'pt_f': '21m00Tcm4TlvDq8ikWAM',
+      'pt_m': '21m00Tcm4TlvDq8ikWAM',
+
+      // Russian
+      'ru_f': '21m00Tcm4TlvDq8ikWAM',
+      'ru_m': '21m00Tcm4TlvDq8ikWAM',
+
+      // Chinese
+      'zh_f': '21m00Tcm4TlvDq8ikWAM',
+      'zh_m': '21m00Tcm4TlvDq8ikWAM',
+
+      // Japanese
+      'ja_f': '21m00Tcm4TlvDq8ikWAM',
+      'ja_m': '21m00Tcm4TlvDq8ikWAM',
     } as Record<string, string>,
   },
 

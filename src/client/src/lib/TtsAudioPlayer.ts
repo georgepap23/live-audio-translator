@@ -287,6 +287,18 @@ class DesktopAudioPlayer implements ITtsAudioPlayer {
         audio.preload = 'auto';
         // @ts-ignore
         audio.playsInline = true;
+        
+        // Helpful diagnostics for "no sound" issues
+        audio.addEventListener('error', () => {
+          // `audio.error` is a MediaError or null
+          console.error('[DesktopAudioPlayer] Audio element error:', audio.error);
+          this.config.onError?.(new Error(`Audio element error: ${audio.error?.code ?? 'unknown'}`));
+        });
+        audio.addEventListener('stalled', () => console.warn('[DesktopAudioPlayer] Audio element stalled'));
+        audio.addEventListener('waiting', () => console.warn('[DesktopAudioPlayer] Audio element waiting (buffering)'));
+        audio.addEventListener('playing', () => console.log('[DesktopAudioPlayer] Audio element playing'));
+        audio.addEventListener('pause', () => console.log('[DesktopAudioPlayer] Audio element paused'));
+
         this.audioElement = audio;
         console.log('[DesktopAudioPlayer] Created Audio element');
       }

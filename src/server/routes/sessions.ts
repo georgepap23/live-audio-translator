@@ -70,6 +70,8 @@ sessionsRouter.post('/', async (req: Request, res: Response) => {
       languageA: body.languageA,
       languageB: body.languageB,
       contextTerms: body.contextTerms,
+      sessionContext: body.sessionContext,
+      sonioxGeneralContext: body.sonioxGeneralContext,
     });
 
     const session = sessionManager.getSession(result.sessionId);
@@ -104,6 +106,10 @@ sessionsRouter.post('/', async (req: Request, res: Response) => {
         contextTerms: Array.isArray(session.dbSession.contextTerms)
           ? session.dbSession.contextTerms as string[]
           : [],
+        sessionContext: session.dbSession.sessionContext || undefined,
+        sonioxGeneralContext: Array.isArray(session.dbSession.sonioxGeneralContext)
+          ? session.dbSession.sonioxGeneralContext as { key: string; value: string }[]
+          : undefined,
       },
     };
 
@@ -141,6 +147,10 @@ sessionsRouter.get('/:id', async (req: Request, res: Response) => {
           contextTerms: Array.isArray(session.dbSession.contextTerms)
             ? session.dbSession.contextTerms as string[]
             : [],
+          sessionContext: session.dbSession.sessionContext || undefined,
+          sonioxGeneralContext: Array.isArray(session.dbSession.sonioxGeneralContext)
+            ? session.dbSession.sonioxGeneralContext as { key: string; value: string }[]
+            : undefined,
         },
       };
       res.json(response);
@@ -170,6 +180,10 @@ sessionsRouter.get('/:id', async (req: Request, res: Response) => {
         contextTerms: Array.isArray(dbSession.contextTerms)
           ? dbSession.contextTerms as string[]
           : [],
+        sessionContext: dbSession.sessionContext || undefined,
+        sonioxGeneralContext: Array.isArray(dbSession.sonioxGeneralContext)
+          ? dbSession.sonioxGeneralContext as { key: string; value: string }[]
+          : undefined,
       },
     };
     res.json(response);

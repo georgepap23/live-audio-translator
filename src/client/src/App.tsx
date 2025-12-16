@@ -9,7 +9,12 @@ interface SessionConfig {
   inputLanguage: string;
   targetLanguage: string;
   contextTerms: string;
-  sessionContext: string; // DeepL translation context
+  sessionContext: string; // DeepL & Soniox translation context
+  // Soniox general context (fixed + dynamic speakers)
+  sonioxDomain: string;
+  sonioxTopic: string;
+  sonioxSpeaker1: string;
+  sonioxExtraSpeakers: string[]; // speaker_2, speaker_3, etc.
   ttsSpeed: number;
   ttsStability: number;
   ttsSimilarityBoost: number;
@@ -34,6 +39,10 @@ export function App() {
     targetLanguage: 'el',
     contextTerms: '',
     sessionContext: '',
+    sonioxDomain: '',
+    sonioxTopic: '',
+    sonioxSpeaker1: '',
+    sonioxExtraSpeakers: [],
     ttsSpeed: 1.0,
     ttsStability: 0.5,
     ttsSimilarityBoost: 0.75,
@@ -173,6 +182,25 @@ export function App() {
 
     try {
       const backendUrl = getBackendUrl();
+      
+      // Build Soniox general context array from individual fields
+      const sonioxGeneralContext: { key: string; value: string }[] = [];
+      if (config.sonioxDomain.trim()) {
+        sonioxGeneralContext.push({ key: 'domain', value: config.sonioxDomain.trim() });
+      }
+      if (config.sonioxTopic.trim()) {
+        sonioxGeneralContext.push({ key: 'topic', value: config.sonioxTopic.trim() });
+      }
+      if (config.sonioxSpeaker1.trim()) {
+        sonioxGeneralContext.push({ key: 'speaker_1', value: config.sonioxSpeaker1.trim() });
+      }
+      // Add extra speakers (speaker_2, speaker_3, etc.)
+      config.sonioxExtraSpeakers.forEach((speaker, index) => {
+        if (speaker.trim()) {
+          sonioxGeneralContext.push({ key: `speaker_${index + 2}`, value: speaker.trim() });
+        }
+      });
+      
       const response = await fetch(`${backendUrl}/api/sessions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -183,6 +211,7 @@ export function App() {
           targetLanguage: config.targetLanguage,
           contextTerms: config.contextTerms.split(',').map(t => t.trim()).filter(Boolean),
           sessionContext: config.sessionContext.trim() || undefined,
+          sonioxGeneralContext: sonioxGeneralContext.length > 0 ? sonioxGeneralContext : undefined,
           ttsConfig: {
             speed: config.ttsSpeed,
             stability: config.ttsStability,
@@ -385,7 +414,7 @@ export function App() {
                   </div>
 
                   <div className="form-group">
-                    <label htmlFor="sessionContext">DeepL - Session Context</label>
+                    <label htmlFor="sessionContext">Session Context (DeepL & Soniox)</label>
                     <textarea
                       id="sessionContext"
                       value={config.sessionContext}
@@ -394,7 +423,132 @@ export function App() {
                       rows={3}
                       disabled={status === 'creating'}
                     />
-                    <small>Describe the session topic or conversation context to improve translation quality</small>
+                    <small>Describe the session topic or conversation context (used by both DeepL and Soniox)</small>
+                  </div>
+
+                  {/* Soniox General Context: Fixed key-value pairs */}
+                  <div className="form-group" style={{ marginTop: '1.5rem', padding: '1rem', background: '#1a3355', borderRadius: '8px', border: '1px solid #376996' }}>
+                    <div style={{ marginBottom: '1rem', fontWeight: '600', color: '#ffffff' }}>
+                      Soniox - General Context (Optional)
+                    </div>
+                    <small style={{ display: 'block', marginBottom: '1rem', color: '#b0c4de' }}>
+                      Structured metadata to guide speech recognition accuracy
+                    </small>
+
+                    {/* Fixed fields: domain, topic, speaker_1 */}
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                      <div style={{ display: 'grid', gridTemplateColumns: '120px 1fr', gap: '0.5rem', alignItems: 'center' }}>
+                        <label style={{ fontWeight: '500', color: '#b0c4de' }}>domain:</label>
+                        <input
+                          type="text"
+                          value={config.sonioxDomain}
+                          onChange={(e) => handleInputChange('sonioxDomain', e.target.value)}
+                          placeholder="e.g., Podcast, Panel, Tech Conference"
+                          disabled={status === 'creating'}
+                          style={{ padding: '0.5rem', border: '2px solid #376996', borderRadius: '6px', background: '#0a1f44', color: '#ffffff' }}
+                        />
+                      </div>
+
+                      <div style={{ display: 'grid', gridTemplateColumns: '120px 1fr', gap: '0.5rem', alignItems: 'center' }}>
+                        <label style={{ fontWeight: '500', color: '#b0c4de' }}>topic:</label>
+                        <input
+                          type="text"
+                          value={config.sonioxTopic}
+                          onChange={(e) => handleInputChange('sonioxTopic', e.target.value)}
+                          placeholder="e.g., AI in Healthcare"
+                          disabled={status === 'creating'}
+                          style={{ padding: '0.5rem', border: '2px solid #376996', borderRadius: '6px', background: '#0a1f44', color: '#ffffff' }}
+                        />
+                      </div>
+
+                      <div style={{ display: 'grid', gridTemplateColumns: '120px 1fr', gap: '0.5rem', alignItems: 'center' }}>
+                        <label style={{ fontWeight: '500', color: '#b0c4de' }}>speaker_1:</label>
+                        <input
+                          type="text"
+                          value={config.sonioxSpeaker1}
+                          onChange={(e) => handleInputChange('sonioxSpeaker1', e.target.value)}
+                          placeholder="e.g., Dr. Alice Johnson"
+                          disabled={status === 'creating'}
+                          style={{ padding: '0.5rem', border: '2px solid #376996', borderRadius: '6px', background: '#0a1f44', color: '#ffffff' }}
+                        />
+                      </div>
+
+                      {/* Dynamic extra speakers */}
+                      {config.sonioxExtraSpeakers.map((speaker, index) => (
+                        <div key={index} style={{ display: 'grid', gridTemplateColumns: '120px 1fr auto', gap: '0.5rem', alignItems: 'center' }}>
+                          <label style={{ fontWeight: '500', color: '#b0c4de' }}>speaker_{index + 2}:</label>
+                          <input
+                            type="text"
+                            value={speaker}
+                            onChange={(e) => {
+                              const newSpeakers = [...config.sonioxExtraSpeakers];
+                              newSpeakers[index] = e.target.value;
+                              setConfig({ ...config, sonioxExtraSpeakers: newSpeakers });
+                            }}
+                            placeholder={`e.g., ${index === 0 ? 'Bob Smith' : 'Guest ' + (index + 2)}`}
+                            disabled={status === 'creating'}
+                            style={{ padding: '0.5rem', border: '2px solid #376996', borderRadius: '6px', background: '#0a1f44', color: '#ffffff' }}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const newSpeakers = config.sonioxExtraSpeakers.filter((_, i) => i !== index);
+                              setConfig({ ...config, sonioxExtraSpeakers: newSpeakers });
+                            }}
+                            disabled={status === 'creating'}
+                            style={{
+                              padding: '0.5rem 0.75rem',
+                              background: '#e74c3c',
+                              color: '#ffffff',
+                              border: 'none',
+                              borderRadius: '6px',
+                              cursor: 'pointer',
+                              fontSize: '0.9rem',
+                              fontWeight: '600',
+                              transition: 'all 0.2s ease'
+                            }}
+                            onMouseEnter={(e) => e.currentTarget.style.background = '#c0392b'}
+                            onMouseLeave={(e) => e.currentTarget.style.background = '#e74c3c'}
+                          >
+                            ✕
+                          </button>
+                        </div>
+                      ))}
+
+                      {/* Add Speaker button */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfig({ ...config, sonioxExtraSpeakers: [...config.sonioxExtraSpeakers, ''] });
+                        }}
+                        disabled={status === 'creating'}
+                        style={{
+                          marginTop: '0.5rem',
+                          padding: '0.5rem 1rem',
+                          background: '#376996',
+                          color: '#ffffff',
+                          border: '1px solid #376996',
+                          borderRadius: '6px',
+                          cursor: 'pointer',
+                          fontSize: '0.9rem',
+                          fontWeight: '600',
+                          transition: 'all 0.2s ease',
+                          boxShadow: '0 2px 8px rgba(55, 105, 150, 0.25)'
+                        }}
+                        onMouseEnter={(e) => {
+                          e.currentTarget.style.background = '#5dade2';
+                          e.currentTarget.style.transform = 'translateY(-2px)';
+                          e.currentTarget.style.boxShadow = '0 8px 20px rgba(55, 105, 150, 0.35)';
+                        }}
+                        onMouseLeave={(e) => {
+                          e.currentTarget.style.background = '#376996';
+                          e.currentTarget.style.transform = 'translateY(0)';
+                          e.currentTarget.style.boxShadow = '0 2px 8px rgba(55, 105, 150, 0.25)';
+                        }}
+                      >
+                        + Add Speaker
+                      </button>
+                    </div>
                   </div>
                 </div>
               </details>

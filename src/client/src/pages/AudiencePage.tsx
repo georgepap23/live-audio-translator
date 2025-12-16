@@ -131,6 +131,7 @@ export function AudiencePage() {
   const [displayMode, setDisplayMode] = useState<DisplayMode>('original');
   const showOnlyFinal = true;
   const [fontSize, setFontSize] = useState<'small' | 'medium' | 'large'>('medium');
+  const [targetLanguage, setTargetLanguage] = useState<string>('en');
 
   // TTS (Text-to-Speech) state - Default OFF for all clients
   // Each client starts fresh and joins audio stream from the moment they enable TTS
@@ -147,6 +148,12 @@ export function AudiencePage() {
   const speakerColorsRef = useRef<Map<string, string>>(new Map());
   const processedMessageIds = useRef<Set<string>>(new Set()); // Track processed messages to avoid duplicates
   const ttsEnabledRef = useRef<boolean>(ttsEnabled); // Track latest TTS state for reconnections
+  const ttsRxStatsRef = useRef<{ utterance: number; chunks: number; bytes: number; startedAtMs: number }>({
+    utterance: 0,
+    chunks: 0,
+    bytes: 0,
+    startedAtMs: 0,
+  });
 
   // ============================================================================
   // Helper Functions
@@ -210,6 +217,17 @@ export function AudiencePage() {
       console.error(`[AudiencePage] Cannot send TTS toggle - WebSocket reference is null`);
     }
   }, [getClientPlatform]);
+
+  // Helper to send target-language change to server
+  const sendTargetLanguage = useCallback((language: string) => {
+    if (!wsRef.current) return;
+    if (wsRef.current.readyState !== WebSocket.OPEN) {
+      console.warn('[AudiencePage] Cannot send target language - WebSocket not open');
+      return;
+    }
+    const message = { type: 'set_target_language', language };
+    wsRef.current.send(JSON.stringify(message));
+  }, []);
 
   // Check if TTS is supported in this environment
   const isTtsSupported = useCallback(() => {
@@ -364,7 +382,7 @@ export function AudiencePage() {
   // Handle TTS audio chunk from server
   // Server sends either PCM (16kHz, 16-bit) or frame-aligned MP3 chunks
   // NOTE: Player is initialized during handleTtsToggle (user gesture) to allow AudioContext resume
-  const handleTtsAudio = useCallback(async (base64Audio: string, _format: TtsAudioFormat = 'mp3') => {
+  const handleTtsAudio = useCallback(async (base64Audio: string, format: TtsAudioFormat = 'mp3') => {
     if (!ttsEnabled) {
       return; // Silently skip - TTS disabled
     }
@@ -376,19 +394,77 @@ export function AudiencePage() {
     }
 
     try {
+      // Track receive stats (helps detect: no-audio vs decode/playback failures)
+      const stats = ttsRxStatsRef.current;
+
+      // Format mismatch is a common silent failure mode (e.g. session switches to MP3 due to iOS client)
+      const expectedFormat = ttsFormatRef.current;
+      if (expectedFormat && expectedFormat !== format) {
+        console.warn(
+          `[AudiencePage] TTS audio format mismatch: expected=${expectedFormat}, got=${format}. ` +
+          `PlayerState=${audioPlayerRef.current.getState()}`
+        );
+
+        // Best-effort recovery: rebuild player to match incoming format.
+        // Note: In some browsers, creating/resuming a new AudioContext may require a user gesture.
+        try {
+          console.log(`[AudiencePage] Re-initializing TTS player for incoming format=${format}...`);
+          const platform = getAudioPlatform();
+          await audioPlayerRef.current.close();
+          audioPlayerRef.current = null;
+          ttsFormatRef.current = null;
+
+          const player = createTtsAudioPlayer({
+            platform,
+            format,
+            sampleRate: 16000,
+            onError: (error) => console.error('[AudiencePage] Audio Player error:', error),
+            onPlaybackStart: () => console.log('[AudiencePage] Audio playback started'),
+            onPlaybackEnd: () => console.log('[AudiencePage] Audio playback ended'),
+            onUtteranceComplete: () => console.log('[AudiencePage] Utterance complete'),
+          });
+          await player.initialize();
+          audioPlayerRef.current = player;
+          ttsFormatRef.current = format;
+          console.log(`[AudiencePage] Re-initialized TTS player (platform=${platform}, format=${format}, state=${player.getState()})`);
+        } catch (e) {
+          console.error('[AudiencePage] Failed to re-initialize TTS player after format mismatch:', e);
+          console.error('[AudiencePage] If audio remains silent, try toggling TTS off/on.');
+          // Continue anyway; the addChunk below will likely fail, but logs will show where.
+        }
+      }
+
       // Decode base64 to binary
       const binaryString = atob(base64Audio);
       const bytes = new Uint8Array(binaryString.length);
       for (let i = 0; i < binaryString.length; i++) {
         bytes[i] = binaryString.charCodeAt(i);
       }
+
+      // Player may have been reset/rebuilt above; re-check before using
+      const playerNow = audioPlayerRef.current;
+      if (!playerNow) {
+        console.warn('[AudiencePage] No audio player available after format handling; dropping TTS chunk');
+        return;
+      }
       
+      stats.chunks += 1;
+      stats.bytes += bytes.length;
+
+      // Low-noise log (first chunk + every 25 chunks)
+      if (stats.chunks === 1 || stats.chunks % 25 === 0) {
+        console.log(
+          `[AudiencePage] Received TTS audio: utterance=${stats.utterance}, chunks=${stats.chunks}, ` +
+          `bytes=${stats.bytes}, latestChunk=${bytes.length}, format=${format}, playerState=${playerNow.getState()}`
+        );
+      }
+
       // Add chunk to audio player
-      audioPlayerRef.current.addChunk(bytes);
+      await playerNow.addChunk(bytes);
     } catch (error) {
       console.error('[AudiencePage] Failed to process TTS audio chunk:', error);
     }
-  }, [ttsEnabled]);
+  }, [ttsEnabled, getAudioPlatform]);
 
   // Handle TTS end - mark utterance complete
   const handleTtsEnd = useCallback(() => {
@@ -425,9 +501,6 @@ export function AudiencePage() {
       
       if (token.isFinal) {
         hasFinalTokens = true;
-        
-        // Skip <end> tokens
-        if (token.text === '<end>') continue;
         
         // Get or create speaker group
         if (!speakerGroups.has(speakerKey)) {
@@ -706,6 +779,9 @@ export function AudiencePage() {
         });
         
         setSession(stateMsg.session);
+        if (stateMsg.session?.targetLanguage) {
+          setTargetLanguage(stateMsg.session.targetLanguage);
+        }
         setHistoryLoading(false);
         
         // Load dialogue buffer directly (already formatted as conversation turns)
@@ -778,6 +854,16 @@ export function AudiencePage() {
           console.log('[AudiencePage] TTS disabled, skipping TTS start');
           break;
         }
+
+        // Reset receive stats for this utterance
+        ttsRxStatsRef.current.utterance += 1;
+        ttsRxStatsRef.current.chunks = 0;
+        ttsRxStatsRef.current.bytes = 0;
+        ttsRxStatsRef.current.startedAtMs = performance.now();
+        console.log(
+          `[AudiencePage] TTS start: utterance=${ttsRxStatsRef.current.utterance}, ` +
+          `expectedFormat=${ttsFormatRef.current ?? 'unknown'}, playerState=${audioPlayerRef.current?.getState() ?? 'no-player'}`
+        );
         
         // Audio player is persistent - ready for new utterance chunks
         // No action needed here, player will handle incoming chunks
@@ -786,6 +872,14 @@ export function AudiencePage() {
 
       case 'tts_end': {
         console.log('[AudiencePage] TTS synthesis ended');
+        if (ttsEnabled) {
+          const stats = ttsRxStatsRef.current;
+          const durationMs = stats.startedAtMs ? (performance.now() - stats.startedAtMs) : 0;
+          console.log(
+            `[AudiencePage] TTS end: utterance=${stats.utterance}, chunks=${stats.chunks}, bytes=${stats.bytes}, ` +
+            `durationMs=${durationMs.toFixed(0)}, playerState=${audioPlayerRef.current?.getState() ?? 'no-player'}`
+          );
+        }
         handleTtsEnd();
         break;
       }
@@ -817,7 +911,12 @@ export function AudiencePage() {
         if (!res.ok) throw new Error('Session not found');
         return res.json();
       })
-      .then(data => setSession(data.session))
+      .then(data => {
+        setSession(data.session);
+        if (data.session?.targetLanguage) {
+          setTargetLanguage(data.session.targetLanguage);
+        }
+      })
       .catch(err => setError(err.message));
   }, [sessionId]);
 
@@ -924,6 +1023,12 @@ export function AudiencePage() {
           fontSize={fontSize}
           onFontSizeChange={setFontSize}
           hasTranslation={!!session?.targetLanguage}
+          targetLanguage={targetLanguage}
+          onTargetLanguageChange={(lang) => {
+            setTargetLanguage(lang);
+            setSession((prev) => (prev ? { ...prev, targetLanguage: lang } : prev));
+            sendTargetLanguage(lang);
+          }}
           ttsEnabled={ttsEnabled}
           onTtsToggle={handleTtsToggle}
         />
