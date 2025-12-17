@@ -64,6 +64,28 @@
   gap: var(--space-lg);
 }
 
+/* Live original transcript (Soniox-style: final + pending) */
+.live-original-container {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-lg);
+}
+
+.live-token-final {
+  opacity: 1;
+}
+
+.live-token-pending {
+  opacity: 0.6;
+  font-style: italic;
+  color: var(--color-text-secondary);
+}
+
+.live-segment-line {
+  display: block; /* each finalized batch on its own line */
+  white-space: pre-wrap;
+}
+
 /* Speaker Card */
 .speaker-card {
   background: var(--color-bg-secondary);

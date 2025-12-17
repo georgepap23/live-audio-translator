@@ -93,6 +93,14 @@ interface ConversationTurn {
   messages: Message[];
 }
 
+interface LiveSpeakerLine {
+  speakerKey: string;
+  speakerLabel: string;
+  speakerColor: string;
+  finalSegments: string[];
+  pendingText: string;
+}
+
 type DisplayMode = 'original' | 'translation';
 
 // Speaker colors
@@ -126,6 +134,7 @@ export function AudiencePage() {
     original: '',
     translated: '',
   });
+  const [liveOriginalLines, setLiveOriginalLines] = useState<LiveSpeakerLine[]>([]);
 
   // Settings
   const [displayMode, setDisplayMode] = useState<DisplayMode>('original');
@@ -148,6 +157,10 @@ export function AudiencePage() {
   const speakerColorsRef = useRef<Map<string, string>>(new Map());
   const processedMessageIds = useRef<Set<string>>(new Set()); // Track processed messages to avoid duplicates
   const ttsEnabledRef = useRef<boolean>(ttsEnabled); // Track latest TTS state for reconnections
+  // Soniox-style live original transcript: append final, replace pending (per speaker)
+  const liveFinalSegmentsBySpeakerRef = useRef<Map<string, string[]>>(new Map());
+  const livePendingBySpeakerRef = useRef<Map<string, string>>(new Map());
+  const liveRenderScheduledRef = useRef(false);
   const ttsRxStatsRef = useRef<{ utterance: number; chunks: number; bytes: number; startedAtMs: number }>({
     utterance: 0,
     chunks: 0,
@@ -489,6 +502,14 @@ export function AudiencePage() {
     // METRICS: Start timing frontend processing
     const frontendStartTime = performance.now();
 
+    // --------------------------------------------------------------------------
+    // Live Original Transcript (Soniox-style):
+    // - append FINAL original tokens per speaker
+    // - replace PENDING (non-final) original hypothesis per speaker
+    // --------------------------------------------------------------------------
+    const finalDeltaBySpeaker = new Map<string, string[]>();
+    const pendingBySpeaker = new Map<string, string[]>();
+
     // SINGLE-PASS: Group tokens by speaker and translation status
     const speakerGroups = new Map<string, { original: string[]; translated: string[] }>();
     let hasFinalTokens = false;
@@ -502,6 +523,12 @@ export function AudiencePage() {
       if (token.isFinal) {
         hasFinalTokens = true;
         
+        // Live original transcript: track ORIGINAL/NONE only
+        if (token.translationStatus !== 'TRANSLATION') {
+          if (!finalDeltaBySpeaker.has(speakerKey)) finalDeltaBySpeaker.set(speakerKey, []);
+          finalDeltaBySpeaker.get(speakerKey)!.push(token.text);
+        }
+
         // Get or create speaker group
         if (!speakerGroups.has(speakerKey)) {
           speakerGroups.set(speakerKey, { original: [], translated: [] });
@@ -522,6 +549,72 @@ export function AudiencePage() {
         } else {
           pendingOriginal.push(token.text);
         }
+
+        // Live original transcript: track ORIGINAL/NONE only
+        if (token.translationStatus !== 'TRANSLATION') {
+          if (!pendingBySpeaker.has(speakerKey)) pendingBySpeaker.set(speakerKey, []);
+          pendingBySpeaker.get(speakerKey)!.push(token.text);
+        }
+      }
+    }
+
+    // Apply live transcript updates:
+    // - push a NEW finalized segment each time we receive any FINAL original tokens
+    // - replace pending hypothesis each message (Soniox-style)
+    if (finalDeltaBySpeaker.size > 0 || pendingBySpeaker.size > 0) {
+      // Push final deltas as separate segments (one batch = one new line)
+      for (const [speakerKey, parts] of finalDeltaBySpeaker) {
+        if (speakerKey === 'unknown') continue;
+        const delta = parts.join('');
+        if (!delta) continue;
+        const prevSegments = liveFinalSegmentsBySpeakerRef.current.get(speakerKey) || [];
+        const nextSegments = [...prevSegments, delta].slice(-200); // cap per speaker
+        liveFinalSegmentsBySpeakerRef.current.set(speakerKey, nextSegments);
+      }
+
+      // Replace pending hypothesis (Soniox resets nonfinal per response)
+      const pendingSpeakers = new Set<string>();
+      for (const [speakerKey, parts] of pendingBySpeaker) {
+        if (speakerKey === 'unknown') continue;
+        const pending = parts.join('');
+        pendingSpeakers.add(speakerKey);
+        livePendingBySpeakerRef.current.set(speakerKey, pending);
+      }
+      // Clear pending for speakers not present in this message
+      for (const speakerKey of livePendingBySpeakerRef.current.keys()) {
+        if (!pendingSpeakers.has(speakerKey)) {
+          livePendingBySpeakerRef.current.set(speakerKey, '');
+        }
+      }
+
+      // Schedule a single UI refresh per frame
+      if (!liveRenderScheduledRef.current) {
+        liveRenderScheduledRef.current = true;
+        requestAnimationFrame(() => {
+          liveRenderScheduledRef.current = false;
+
+          const keys = new Set<string>();
+          for (const k of liveFinalSegmentsBySpeakerRef.current.keys()) keys.add(k);
+          for (const k of livePendingBySpeakerRef.current.keys()) keys.add(k);
+
+          const lines: LiveSpeakerLine[] = Array.from(keys)
+            .filter((k) => k !== 'unknown')
+            .map((speakerKey) => {
+              const speakerLabel = getSpeakerLabel(speakerKey) || 'Unknown';
+              const speakerColor = getSpeakerColor(speakerKey);
+              return {
+                speakerKey,
+                speakerLabel,
+                speakerColor,
+                finalSegments: liveFinalSegmentsBySpeakerRef.current.get(speakerKey) || [],
+                pendingText: livePendingBySpeakerRef.current.get(speakerKey) || '',
+              };
+            })
+            .filter((l) => l.finalSegments.some((s) => s.trim()) || l.pendingText.trim())
+            .sort((a, b) => (parseInt(a.speakerKey) || 0) - (parseInt(b.speakerKey) || 0));
+
+          setLiveOriginalLines(lines);
+        });
       }
     }
 
@@ -897,7 +990,7 @@ export function AudiencePage() {
   // Scroll to bottom when new captions arrive
   useEffect(() => {
     captionsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [pendingText, conversationTurns]);
+  }, [pendingText, conversationTurns, liveOriginalLines]);
 
   // Fetch session info
   useEffect(() => {
@@ -1045,8 +1138,48 @@ export function AudiencePage() {
         )}
 
         <div className="captions-scroll">
+          {/* Live original transcript (shows final + pending tokens, Soniox-style) */}
+          {displayMode === 'original' && liveOriginalLines.length > 0 && (
+            <div className="live-original-container">
+              {liveOriginalLines.map((line) => (
+                <div key={`live-${line.speakerKey}`} className="speaker-card">
+                  <div
+                    className="speaker-header"
+                    style={{ borderLeftColor: line.speakerColor }}
+                  >
+                    <span
+                      className="speaker-name"
+                      style={{ color: line.speakerColor }}
+                    >
+                      {line.speakerLabel}
+                    </span>
+                  </div>
+                  <div className="speaker-messages">
+                    <div className="message-block">
+                      <div className="message-text original">
+                        {line.finalSegments.map((seg, idx) => (
+                          <span
+                            key={`seg-${line.speakerKey}-${idx}`}
+                            className="live-segment-line live-token-final"
+                          >
+                            {seg}
+                          </span>
+                        ))}
+                        {line.pendingText && (
+                          <span className="live-segment-line live-token-pending">
+                            {line.pendingText}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
           {/* Render conversation turns (dialogue style) */}
-          {conversationTurns.map((turn) => (
+          {displayMode === 'translation' && conversationTurns.map((turn) => (
             <div key={turn.id} className="speaker-card">
               {/* Speaker Header */}
               <div 
@@ -1068,12 +1201,7 @@ export function AudiencePage() {
                     key={message.id} 
                     className={`message-block ${message.isNew ? 'new-entry' : ''}`}
                   >
-                    {displayMode === 'original' && message.originalText && (
-                      <div className="message-text original">
-                        {message.originalText}
-                      </div>
-                    )}
-                    {displayMode === 'translation' && message.translatedText && (
+                    {message.translatedText && (
                       <div className="message-text translation">
                         {message.translatedText}
                       </div>
@@ -1085,7 +1213,7 @@ export function AudiencePage() {
           ))}
           
           {/* Pending (non-final) text */}
-          {!showOnlyFinal && (pendingText.original || pendingText.translated) && pendingText.speaker && (
+          {displayMode === 'translation' && !showOnlyFinal && (pendingText.original || pendingText.translated) && pendingText.speaker && (
             <div className="speaker-card">
               <div 
                 className="speaker-header"
@@ -1100,12 +1228,7 @@ export function AudiencePage() {
               </div>
               <div className="speaker-messages">
                 <div className="message-block pending">
-                  {displayMode === 'original' && pendingText.original && (
-                    <div className="message-text original pending">
-                      {pendingText.original}
-                    </div>
-                  )}
-                  {displayMode === 'translation' && pendingText.translated && (
+                  {pendingText.translated && (
                     <div className="message-text translation pending">
                       {pendingText.translated}
                     </div>
@@ -1119,7 +1242,9 @@ export function AudiencePage() {
         </div>
 
         {/* Empty state */}
-        {conversationTurns.length === 0 && !pendingText.original && !pendingText.translated && !historyLoading && (
+        {((displayMode === 'original' && liveOriginalLines.length === 0) ||
+          (displayMode === 'translation' && conversationTurns.length === 0 && !pendingText.original && !pendingText.translated)) &&
+          !historyLoading && (
           <div className="empty-state">
             <p>Waiting for captions...</p>
             <p className="empty-hint">

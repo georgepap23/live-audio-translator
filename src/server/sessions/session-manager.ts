@@ -96,6 +96,8 @@ interface ActiveSession {
   
   // DeepL translation support (when translationEngine === 'deepl')
   contextWindowBuffer?: ContextWindowBuffer; // Global context window (previous 20 final ORIGINAL tokens)
+  // Global DeepL context buffer (exact previous DeepL input utterance)
+  lastDeepLInputUtterance?: string | null;
   deeplQueue?: Array<DeepLTranslationJob>; // Queue for DeepL translation jobs
   deeplProcessing?: boolean; // Flag to track if DeepL is currently processing
 }
@@ -216,6 +218,7 @@ class SessionManager extends EventEmitter {
       currentTtsSession: null, // Track current TTS session
       // DeepL translation support (initialize if using DeepL)
       contextWindowBuffer: config.translationEngine === 'deepl' ? new ContextWindowBuffer(5) : undefined,
+      lastDeepLInputUtterance: config.translationEngine === 'deepl' ? null : undefined,
       deeplQueue: config.translationEngine === 'deepl' ? [] : undefined,
       deeplProcessing: config.translationEngine === 'deepl' ? false : undefined,
     };
@@ -651,22 +654,34 @@ class SessionManager extends EventEmitter {
 
       // ========================================================================
       // STEP 3: BROADCAST TO AUDIENCE (critical path - lowest latency)
-      // Only broadcast FINAL tokens (Soniox translation forces aggressive finalization)
+      // Broadcast BOTH final + non-final tokens
+      // - Final tokens are append-only and permanent
+      // - Non-final tokens are a replaceable hypothesis (Soniox-style)
       // ========================================================================
       const broadcastTime = new Date().toISOString();
       const hasFinalTokens = processed.finalTokens.length > 0;
-      
-      // Only broadcast final tokens
-      if (hasFinalTokens) {
+      const hasPendingTokens = processed.pendingTokens.length > 0;
+
+      // Broadcast whenever we have anything (final or pending)
+      if (hasFinalTokens || hasPendingTokens) {
+        const tokensToBroadcast: SttToken[] = [
+          ...processed.finalTokens,
+          ...processed.pendingTokens,
+        ];
+
         this.broadcastToAudience(sessionId, {
           type: 'tokens',
-          tokens: processed.finalTokens,
+          tokens: tokensToBroadcast,
         });
 
         // Log detailed token info to debug what we're broadcasting
-        const tokenTexts = processed.finalTokens.map((t: SttToken) => `"${t.text}"`).join(', ');
+        const tokenTexts = tokensToBroadcast.map((t: SttToken) => `${t.isFinal ? 'F' : 'P'}:"${t.text}"`).join(', ');
         const hasEndToken = processed.finalTokens.some((t: SttToken) => t.text === '<end>');
-        console.log(`[TIMING] ✓ ORIGINAL tokens broadcast at ${broadcastTime} | Session: ${sessionId} | Count: ${processed.finalTokens.length} | Tokens: [${tokenTexts}]${hasEndToken ? ' ⚠️ INCLUDES <end>' : ''}`);
+        console.log(
+          `[TIMING] ✓ TOKENS broadcast at ${broadcastTime} | Session: ${sessionId} | ` +
+          `Final=${processed.finalTokens.length}, Pending=${processed.pendingTokens.length} | ` +
+          `Tokens: [${tokenTexts}]${hasEndToken ? ' ⚠️ INCLUDES <end>' : ''}`
+        );
       }
 
       // Check for <end> token and prepare utterance finalization
@@ -1003,7 +1018,7 @@ class SessionManager extends EventEmitter {
    */
   private enqueueDeepLTranslation(sessionId: string, finalTokens: SttToken[]): void {
     const session = this.sessions.get(sessionId);
-    if (!session || !session.contextWindowBuffer || !session.deeplQueue) {
+    if (!session || !session.deeplQueue) {
       return; // DeepL not enabled for this session
     }
 
@@ -1028,22 +1043,10 @@ class SessionManager extends EventEmitter {
       tokensBySpeaker.get(speakerKey)!.push(token);
     }
 
-    // Get session context (DeepL conversation context)
+    // Session context (static per session). We will inject the dynamic
+    // "previous-sentence: ..." context at SEND time (in processDeepLQueue),
+    // so queued jobs don't capture stale context.
     const sessionContext = session.dbSession.sessionContext || '';
-
-    // Get GLOBAL previous 20 final ORIGINAL token texts (before adding current batch)
-    // Context is global across all speakers
-    const prev20Texts = session.contextWindowBuffer.getLastAsString('global', 20, ' ');
-    
-    // Build global context: session context + previous 20 tokens (from any speaker)
-    const contextParts: string[] = [];
-    if (sessionContext) {
-      contextParts.push(sessionContext);
-    }
-    if (prev20Texts) {
-      contextParts.push(`Previous: ${prev20Texts}`);
-    }
-    const globalContext = contextParts.join('\n\n');
 
     // Get source and target languages
     const sourceLang = session.dbSession.inputLanguage;
@@ -1064,21 +1067,18 @@ class SessionManager extends EventEmitter {
         language: tokens[0].language,
       };
 
-      // Create job with global context
+      // Create job with base context only (dynamic previous-sentence is injected at send time)
       const job: DeepLTranslationJob = {
         sessionId,
         speakerKey,
         text,
-        context: globalContext,
+        context: sessionContext,
         sourceLang,
         targetLang,
         timingMeta,
       };
 
       session.deeplQueue.push(job);
-
-      // Update GLOBAL context window buffer with current batch (for next translation)
-      session.contextWindowBuffer.pushMany('global', tokens.map((t) => t.text));
     }
 
     // Start processing if not already running
@@ -1101,11 +1101,46 @@ class SessionManager extends EventEmitter {
     session.deeplProcessing = true;
 
     while (session.deeplQueue.length > 0) {
-      // Take a micro-batch (e.g., up to 5 jobs at once)
-      const batchSize = Math.min(5, session.deeplQueue.length);
+      // No batching: process exactly 1 utterance per DeepL call
+      const batchSize = 1;
       const jobs = session.deeplQueue.splice(0, batchSize);
 
       try {
+        // Inject dynamic DeepL context at SEND time:
+        // context = sessionContext + (previous-sentence: {lastDeepLInputUtterance})
+        const job = jobs[0];
+        if (job) {
+          const sessionContext = session.dbSession.sessionContext || '';
+          const prev = session.lastDeepLInputUtterance || null;
+
+          const contextParts: string[] = [];
+          if (sessionContext) contextParts.push(sessionContext);
+          if (prev) contextParts.push(`previous-sentence: ${prev}`);
+
+          job.context = contextParts.join('\n\n');
+
+          const prevSnippet = prev ? `${prev.substring(0, 80)}${prev.length > 80 ? '...' : ''}` : '';
+          const currSnippet = job.text ? `${job.text.substring(0, 80)}${job.text.length > 80 ? '...' : ''}` : '';
+
+          if (prev) {
+            console.log(
+              `[DeepL Context] Using previous-sentence | session=${sessionId} | prev="${prevSnippet}" | curr="${currSnippet}"`
+            );
+          } else {
+            console.log(
+              `[DeepL Context] No previous-sentence (first call) | session=${sessionId} | curr="${currSnippet}"`
+            );
+          }
+
+          // Store the current utterance for the NEXT call (only if non-empty)
+          if (job.text && job.text.trim()) {
+            session.lastDeepLInputUtterance = job.text;
+            console.log(
+              `[DeepL Context] Stored for next call | session=${sessionId} | stored="${currSnippet}"`
+            );
+          }
+        }
+
         // Call DeepL worker
         const result = await this.workerPool.execute('deepl-batching', { jobs });
 
