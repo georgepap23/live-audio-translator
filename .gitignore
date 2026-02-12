@@ -4,10 +4,10 @@ node_modules/
 # Build output
 dist/
 
-# Environment files
+# Environment files (contain API keys and secrets)
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
 
 # IDE
 .idea/
@@ -34,6 +34,10 @@ coverage/
 tmp/
 temp/
 
-# Ngrok config (contains authtoken)
+# Ngrok config (contains authtokens)
 ngrok.yml
+!ngrok.yml.example
+
+# OS files
+Thumbs.db
 

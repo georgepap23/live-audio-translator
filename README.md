@@ -84,21 +84,13 @@ npm run dev:all
 
 ## Architecture
 
-```
-┌─────────────┐     ┌──────────────┐     ┌─────────────┐
-│   Panel     │────▶│   Backend    │────▶│  Audience   │
-│  (Speaker)  │     │  (Server)    │     │  (Viewers)  │
-└─────────────┘     └──────────────┘     └─────────────┘
-     │                     │                     │
-     │ Audio (PCM)         │ STT + Translation   │ Captions + TTS
-     │ WebSocket           │ SessionManager       │ WebSocket
-     │                     │                     │
-     │                     ▼                     │
-     │              ┌──────────────┐            │
-     │              │   Soniox      │            │
-     │              │   ElevenLabs  │            │
-     └──────────────▶   PostgreSQL  ◀────────────┘
-```
+- **Panel (Speaker)** captures microphone audio (PCM 16-bit, 16kHz) and streams it to the backend via WebSocket
+- **Backend (Node.js/Express)** orchestrates the full pipeline through the SessionManager:
+  - Forwards audio to **Soniox** for real-time STT with speaker diarization
+  - Sends transcribed text to **DeepL** for translation
+  - Optionally synthesizes translated text via **ElevenLabs** TTS
+  - Persists sessions, tokens, and utterances to **PostgreSQL** (via Prisma)
+- **Audience (Viewers)** receive real-time captions and TTS audio over WebSocket
 
 ## Project Structure
 
@@ -181,8 +173,3 @@ See [docs/quick-start-guide.md](docs/quick-start-guide.md) for detailed instruct
 ## Documentation
 
 - [Quick Start Guide](docs/quick-start-guide.md)
-- [Pipeline Overview](docs/pipeline.md)
-
-## License
-
-MIT

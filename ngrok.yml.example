@@ -1,0 +1,9 @@
+# Ngrok configuration for two separate free accounts
+# Each account gets its own authtoken and domain
+# See README.md for setup instructions
+
+# Frontend account authtoken (Account 1)
+authtoken_frontend: YOUR_FRONTEND_TOKEN_HERE
+
+# Backend account authtoken (Account 2)
+authtoken_backend: YOUR_BACKEND_TOKEN_HERE
